@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Camera, CheckCircle2, Image as ImageIcon, Leaf, Loader2, SwitchCamera, Upload } from "lucide-react";
-import { prepareCleanImageForAI } from "../utils/security";
+import { prepareCleanImageForAI, safeParseJsonResponse } from "../utils/security";
 
 interface MobileCaptureViewProps {
   sessionId: string;
@@ -23,10 +23,11 @@ export function MobileCaptureView({ sessionId }: MobileCaptureViewProps) {
 
   useEffect(() => {
     fetch(`/api/capture-sessions/${encodeURIComponent(sessionId)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data?.farmerName) setFarmerName(data.farmerName);
-        if (data?.farmerEmail) setFarmerEmail(data.farmerEmail);
+      .then((r) => safeParseJsonResponse<{ farmerName?: string; farmerEmail?: string }>(r))
+      .then((parsed) => {
+        if (!parsed.ok || !parsed.data) return;
+        if (parsed.data.farmerName) setFarmerName(parsed.data.farmerName);
+        if (parsed.data.farmerEmail) setFarmerEmail(parsed.data.farmerEmail);
       })
       .catch(() => {});
   }, [sessionId]);

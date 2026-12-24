@@ -88,8 +88,16 @@ const PRODUCE_EVALUATION_SCHEMA = {
     },
     category: {
       type: "string",
-      enum: ["Vegetable", "Fruit", "Grain", "Leafy Greens", "Spice / Root"],
-      description: "Primary category of the produce.",
+      enum: [
+        "Vegetable",
+        "Fruit",
+        "Grain",
+        "Leafy Greens",
+        "Spice / Root",
+        "Cash Crop / Cotton",
+        "Pulse / Legume",
+      ],
+      description: "Primary category of the agricultural crop or produce.",
     },
     health_score: {
       type: "integer",
@@ -213,29 +221,33 @@ app.post("/api/evaluate-produce", async (req, res) => {
       .filter(Boolean)
       .join("\n");
 
-    const promptText = `Inspect this farmer's produce photo in two tolerant, practical steps designed for real-world phone cameras and uploads.
+    const promptText = `Inspect this farmer's agricultural crop or produce photo in two tolerant, practical steps designed for real-world phone cameras and uploads.
 
 STEP 1 — Recognizability Check (Be Tolerant of Real Phone Photos):
 Be forgiving of normal smartphone camera compression, JPEG artifacts, slightly soft focus, minor motion softness, indoor/shade lighting, or gallery uploads.
-- If ANY fruit, vegetable, grain, leafy green, spice, or root crop is recognizable—even if lighting or focus is slightly imperfect—set is_clear to true and rejection_reason to 'none'.
+- If ANY agricultural crop or produce is recognizable—including cash crops like Cotton (Kapas), grains (wheat/paddy/maize), pulses/legumes (dal/beans), fruits, vegetables, leafy greens, spices, or roots—even if lighting or focus is slightly imperfect, set is_clear to true and rejection_reason to 'none'.
 - If the photo is slightly blurry, soft, compressed, or dim, DO NOT reject it: keep is_clear as true and set needs_better_lighting_or_focus to true.
 - If the photo is sharp and reasonably well-lit, set is_clear to true and needs_better_lighting_or_focus to false.
-- ONLY reject (set is_clear to false) if the image is completely pitch black, totally blank/solid color, completely covered/obstructed, or contains no recognizable agricultural produce at all.
+- ONLY reject (set is_clear to false) if the image is completely pitch black, totally blank/solid color, completely covered/obstructed, or contains no recognizable agricultural crop/produce at all.
 
-STEP 2 — Produce Health, Edibility & Price Estimation (Whenever is_clear is true, including slightly soft/dim photos):
-- Identify the specific crop accurately (ignore the farmer's optional hint if the photo visibly shows a different crop).
+STEP 2 — Crop Quality, Cleanliness, Moisture/Mold Check & Mandi/Retail Price Estimation (Whenever is_clear is true):
+- Identify the specific crop accurately (e.g., "Raw Seed Cotton (Kapas)", "Basmati Paddy", "Toor Dal", "Desi Red Tomatoes", "Alphonso Mangoes"). Ignore the farmer's optional hint if the photo visibly shows a different crop.
+- Evaluate crop-specific quality criteria:
+  * Cash Crops (like Cotton): fiber brightness & cleanliness, absence of leaf trash/stains, boll maturity, low moisture/dampness, and absence of mold or bollworm damage.
+  * Grains & Pulses: grain uniformity, cleanliness/dust freedom, dryness (moisture absence), broken grain ratio, and pest/mold absence.
+  * Fruits, Vegetables, Leafy Greens & Spices: color vibrancy, firmness, blemishes, stem/leaf freshness, and moisture/mold absence.
 - Assign a realistic health_score (0–100) and matching quality_grade:
   * 85–100: "Grade A: Premium Fresh"
   * 65–84: "Grade B: Good / Ripe"
   * 40–64: "Grade C: Fair / Quick Sale"
   * Below 40 or clearly spoiled/moldy/rotten: "Rejected"
-- Assign edibility_status:
-  * "Safe & Healthy to Eat" for fresh, wholesome produce
-  * "Consume Soon" for ripe, slightly bruised, or wilted-but-edible produce
+- Assign edibility_status (for non-edible cash crops like Cotton, use "Safe & Healthy to Eat" if clean & market-safe so the listing is accepted, and "Not Safe to Sell" if severely molded/damaged):
+  * "Safe & Healthy to Eat" for clean, wholesome, market-ready crops/produce
+  * "Consume Soon" for ripe, slightly bruised, or wilted-but-usable produce
   * "Not Safe to Sell" ONLY if clearly visible mold, severe rot, fungal patches, oozing decay, or significant pest damage is present (MUST set is_sellable to false!)
-- Provide 2 to 3 crisp visual inspection_points describing color vibrancy, skin firmness, bruising/blemishes, or stem/leaf freshness.
-- Suggest realistic Indian direct-to-customer retail INR (₹/kg) prices based on the crop and grade (min, max, and single suggested price). Do NOT underestimate high-value produce like Alphonso mangoes or fresh turmeric, and keep staples like tomatoes/onions realistic for India.
-- Provide a brief shelf_life_note (e.g. "Best within 4–5 days").
+- Provide 2 to 3 crisp visual inspection_points describing fiber/crop cleanliness, moisture/mold absence, color vibrancy, or firmness.
+- Suggest realistic Indian mandi/direct-to-customer retail INR (₹/kg) prices based on the crop and grade (min, max, and single suggested price). E.g. Raw Cotton ~₹65–₹82/kg, Wheat ~₹26–₹36/kg, Pulses ~₹100–₹165/kg, Alphonso Mangoes ~₹380–₹550/kg.
+- Provide a brief shelf_life_note (e.g. "Best within 4–5 days" or "Store dry · 6+ months").
 
 ${contextLines}`;
 
@@ -322,6 +334,66 @@ ${contextLines}`;
           ? "Gemini API authentication failed. Please check Settings > Secrets."
           : err?.message || "Failed to evaluate produce photo. Please try again.";
     return res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+  }
+});
+
+// ---- AgroTwin Digital Twin Farm Land Analysis ----
+app.post("/api/analyze-farm", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        error: "Gemini API key is not configured on the server.",
+      });
+    }
+
+    const { imageBase64, soilInputs, farmerName, location } = req.body ?? {};
+    const safeFarmer = typeof farmerName === "string" ? farmerName.trim().slice(0, 80) : "Farmer";
+    const safeLocation = typeof location === "string" ? location.trim().slice(0, 120) : "India";
+    const soil = soilInputs && typeof soilInputs === "object" ? soilInputs : {};
+
+    const promptText = `Analyze this farm field / soil plot for ${safeFarmer} in ${safeLocation}.
+Soil inputs:
+- Soil Type: ${String(soil.soilType || "Not specified").slice(0, 60)}
+- pH: ${String(soil.ph || "Not specified").slice(0, 16)}
+- N-P-K: ${String(soil.nitrogen || "-")}-${String(soil.phosphorus || "-")}-${String(soil.potassium || "-")}
+- Acreage: ${String(soil.acreage || "Not specified").slice(0, 16)} acres
+
+Return JSON with:
+- overallHealthScore (30-100)
+- bestZoneHeadline (e.g., "Plot A — High Fertility & Optimal Moisture (92/100)")
+- verdictSummary (clearly explain which farm zone is best/nice and which need irrigation/nutrients)
+- soilAssessment (concise soil insight)
+- irrigationPriority (actionable irrigation plan)
+- zones (9 items representing a 3x3 grid Plot A..Plot I with zoneId, name, row 0-2, col 0-2, healthScore, moistureScore, fertilityScore, status 'optimal'|'moderate'|'needs_water', note)
+- cropPredictions (top 3 profitable & climate-suitable crops with cropName, category, suitabilityScore, expectedYieldPerAcre, estimatedProfitPerAcreInr, irrigationSchedule, fertilizerAdvice, reason)`;
+
+    const inputParts: any[] = [];
+    if (typeof imageBase64 === "string" && imageBase64.length > 100) {
+      const { data, mime } = sanitizeImagePayload(imageBase64, "image/jpeg");
+      inputParts.push({ type: "image", mime_type: mime, data });
+    }
+    inputParts.push({ type: "text", text: promptText });
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      system_instruction:
+        "You are an expert Indian precision-agronomy AI powering AgroTwin 3D Digital Twin. Respond strictly with valid JSON matching the requested schema.",
+      input: inputParts,
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+      },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      return res.status(502).json({ error: "AgroTwin AI returned an empty response." });
+    }
+    return res.json(JSON.parse(rawText));
+  } catch (err: any) {
+    console.error("[analyze-farm] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Failed to analyze farm plot." });
   }
 });
 

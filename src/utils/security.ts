@@ -127,40 +127,100 @@ export function formatInr(amount: number): string {
 }
 
 /**
- * Prepares a clean, resized JPEG version of a captured/uploaded produce photo
- * for Gemini Vision analysis (without any text watermark overlay).
+ * Compresses & resizes any image data URL on an HTML5 <canvas> to a max width
+ * (default 800px) and JPEG quality (default 0.75) so payloads stay ~80-120KB
+ * and never trigger Vercel's body-size limit or 10-second function timeout.
  */
-export function prepareCleanImageForAI(
+export function compressImageForAI(
   sourceDataUrl: string,
-  maxDim = 1280
+  maxWidth = 800,
+  quality = 0.75
 ): Promise<string> {
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
       let { width, height } = img;
-      if (width > maxDim || height > maxDim) {
-        if (width >= height) {
-          height = Math.round((height * maxDim) / width);
-          width = maxDim;
-        } else {
-          width = Math.round((width * maxDim) / height);
-          height = maxDim;
-        }
+      if (width > maxWidth) {
+        height = Math.round((height * maxWidth) / width);
+        width = maxWidth;
+      }
+      if (height > maxWidth * 1.25) {
+        const scale = (maxWidth * 1.25) / height;
+        width = Math.round(width * scale);
+        height = Math.round(height * scale);
       }
       const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
+      canvas.width = Math.max(1, width);
+      canvas.height = Math.max(1, height);
       const ctx = canvas.getContext("2d");
       if (!ctx) {
         resolve(sourceDataUrl);
         return;
       }
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL("image/jpeg", 0.9));
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL("image/jpeg", quality));
     };
     img.onerror = () => resolve(sourceDataUrl);
     img.src = sourceDataUrl;
   });
+}
+
+/**
+ * Prepares a clean, resized JPEG version of a captured/uploaded produce photo
+ * for Gemini Vision analysis (max width 800px, quality 0.75, no watermark).
+ */
+export function prepareCleanImageForAI(
+  sourceDataUrl: string,
+  maxDim = 800
+): Promise<string> {
+  return compressImageForAI(sourceDataUrl, maxDim, 0.75);
+}
+
+/**
+ * Safely reads a Fetch Response as text before JSON.parse so plain-text / HTML
+ * error responses (like Vercel's 404 "The page could not be found") never crash
+ * the UI with SyntaxError: Unexpected token 'T'.
+ */
+export async function safeParseJsonResponse<T = any>(
+  response: Response
+): Promise<{ ok: boolean; status: number; data: T | null; rawText: string; error?: string }> {
+  const rawText = await response.text();
+  let data: T | null = null;
+  let parseError: string | undefined;
+
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText) as T;
+    } catch {
+      parseError = rawText.trim().slice(0, 180);
+    }
+  }
+
+  if (!response.ok) {
+    const serverMsg =
+      data && typeof data === "object" && "error" in data
+        ? String((data as { error?: unknown }).error || "")
+        : "";
+    return {
+      ok: false,
+      status: response.status,
+      data,
+      rawText,
+      error: serverMsg || parseError || `Server returned HTTP ${response.status}`,
+    };
+  }
+
+  if (!data && parseError) {
+    return {
+      ok: false,
+      status: response.status,
+      data: null,
+      rawText,
+      error: `Unexpected non-JSON response: ${parseError}`,
+    };
+  }
+
+  return { ok: true, status: response.status, data, rawText };
 }
 
 /**

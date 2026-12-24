@@ -212,7 +212,7 @@ export function ReserveModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="w-full min-h-[46px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl cursor-pointer"
+                className="w-full min-h-[46px] bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold rounded-xl cursor-pointer"
               >
                 Back to Marketplace
               </button>
@@ -273,9 +273,9 @@ export function ReserveModal({
                 type="button"
                 disabled={submitting}
                 onClick={handleCompletePayment}
-                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full min-h-[48px] bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                <ShieldCheck className="w-4 h-4" />
+                <ShieldCheck className="w-4 h-4 text-[#38BDF8]" />
                 {submitting
                   ? "Confirming Order…"
                   : `Confirm Payment · ${formatInr(totalPayable)}`}
@@ -410,7 +410,7 @@ export function ReserveModal({
 
               <button
                 type="submit"
-                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl cursor-pointer"
+                className="w-full min-h-[48px] bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold rounded-xl cursor-pointer"
               >
                 Pay {formatInr(totalPayable)} Now
               </button>

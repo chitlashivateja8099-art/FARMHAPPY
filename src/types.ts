@@ -5,7 +5,9 @@ export type ProduceCategory =
   | "Fruit"
   | "Grain"
   | "Leafy Greens"
-  | "Spice / Root";
+  | "Spice / Root"
+  | "Cash Crop / Cotton"
+  | "Pulse / Legume";
 
 export type QualityGrade =
   | "Grade A: Premium Fresh"
@@ -169,7 +171,10 @@ export type NotificationEventType =
   | "listing_verified"
   | "photo_rejected"
   | "order_created"
-  | "chat_message";
+  | "chat_message"
+  | "agro_twin_analyzed"
+  | "farm_visit_booked"
+  | "farm_visit_updated";
 
 export type NotificationDeliveryStatus =
   | "sent_emailjs"
@@ -194,6 +199,98 @@ export interface EmailJsConfig {
   serviceId: string;
   templateId: string;
   publicKey: string;
+}
+
+export interface CeoAlertConfig {
+  ceoMobileNumber: string;
+  webhookUrl: string;
+  browserPushEnabled: boolean;
+}
+
+export interface AgroTwinZone {
+  zoneId: string;
+  name: string;
+  row: number;
+  col: number;
+  healthScore: number;
+  moistureScore: number;
+  fertilityScore: number;
+  status: "optimal" | "moderate" | "needs_water";
+  note: string;
+}
+
+export interface AgroTwinCropPrediction {
+  cropName: string;
+  category: string;
+  suitabilityScore: number;
+  expectedYieldPerAcre: string;
+  estimatedProfitPerAcreInr: number;
+  irrigationSchedule: string;
+  fertilizerAdvice: string;
+  reason: string;
+}
+
+export interface AgroTwinAnalysisResult {
+  overallHealthScore: number;
+  bestZoneHeadline: string;
+  verdictSummary: string;
+  soilAssessment: string;
+  irrigationPriority: string;
+  zones: AgroTwinZone[];
+  cropPredictions: AgroTwinCropPrediction[];
+  analysisSource?: "gemini_server" | "gemini_client" | "local_simulation";
+}
+
+export interface AgroTwinReport extends AgroTwinAnalysisResult {
+  twinId: string;
+  farmerId: string;
+  ownerUid: string;
+  farmerName: string;
+  location: string;
+  imageUrl?: string;
+  soilInputs: {
+    soilType: string;
+    ph: string;
+    nitrogen: string;
+    phosphorus: string;
+    potassium: string;
+    acreage: string;
+  };
+  waterSlider: number;
+  fertilizerSlider: number;
+  createdAt: string;
+}
+
+export type FarmVisitTimeSlot = "Morning (7:00 AM - 10:30 AM)" | "Evening (4:00 PM - 6:30 PM)";
+
+export type FarmVisitPurpose =
+  | "Inspect Crops"
+  | "Direct Bulk Purchase"
+  | "Family Farm Tour";
+
+export type FarmVisitStatus = "pending" | "approved" | "rescheduled";
+
+export interface FarmVisitRequest {
+  visitId: string;
+  farmerId: string;
+  farmerUid: string;
+  farmerName: string;
+  farmerPhone: string;
+  location: string;
+  agroTwinScore: number;
+  buyerUid: string;
+  buyerName: string;
+  buyerEmail: string;
+  buyerPhone?: string;
+  preferredDate: string;
+  timeSlot: FarmVisitTimeSlot;
+  visitorsCount: number;
+  purpose: FarmVisitPurpose;
+  notes?: string;
+  status: FarmVisitStatus;
+  rescheduleDate?: string;
+  rescheduleNote?: string;
+  createdAt: string;
 }
 
 export interface CustomFirebaseConfig {

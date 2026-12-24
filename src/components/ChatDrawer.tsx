@@ -91,8 +91,8 @@ export function ChatDrawer({
             <button
               type="button"
               onClick={() => setSenderRole("buyer")}
-              className={`px-3 py-1 text-xs font-medium rounded cursor-pointer ${
-                senderRole === "buyer" ? "bg-white text-[#17261A] shadow-xs" : "text-[#506154]"
+              className={`px-3 py-1 text-xs font-semibold rounded cursor-pointer ${
+                senderRole === "buyer" ? "bg-[#0F4C81] text-white shadow-xs" : "text-[#506154]"
               }`}
             >
               Buyer
@@ -129,8 +129,8 @@ export function ChatDrawer({
                   <div
                     className={`max-w-[82%] px-3.5 py-2.5 rounded-2xl text-sm leading-relaxed ${
                       isBuyer
-                        ? "bg-[#1B5E20] text-white rounded-br-sm"
-                        : "bg-white border border-[#E5E0D5] text-[#17261A] rounded-bl-sm"
+                        ? "bg-[#0F4C81] text-white rounded-br-sm"
+                        : "bg-[#EBF5EC] border border-[#1B5E20]/25 text-[#17261A] rounded-bl-sm"
                     }`}
                   >
                     {msg.text}
@@ -170,7 +170,7 @@ export function ChatDrawer({
           <button
             type="submit"
             disabled={!draft.trim()}
-            className="min-h-[44px] min-w-[44px] rounded-xl bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] text-white flex items-center justify-center cursor-pointer"
+            className="min-h-[44px] min-w-[44px] rounded-xl bg-[#0F4C81] hover:bg-[#0A3A63] disabled:bg-slate-300 text-white flex items-center justify-center cursor-pointer"
             aria-label="Send message"
           >
             <Send className="w-4 h-4" />

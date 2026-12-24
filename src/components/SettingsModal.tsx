@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CheckCircle2, Cloud, LogIn, LogOut, Mail, X } from "lucide-react";
+import { CheckCircle2, Cloud, LogIn, LogOut, Mail, Sparkles, X } from "lucide-react";
 import type { User } from "firebase/auth";
 import {
   getStoredCustomFirebaseConfig,
@@ -9,6 +9,7 @@ import {
   signOutFirebase,
 } from "../services/firebaseClient";
 import { loadEmailJsConfig, saveEmailJsConfig } from "../services/emailService";
+import { getStoredGeminiApiKey, saveStoredGeminiApiKey } from "../services/geminiService";
 import { CEO_EMAIL, type CustomFirebaseConfig, type EmailJsConfig } from "../types";
 
 interface SettingsModalProps {
@@ -36,6 +37,7 @@ export function SettingsModal({
   const [serviceId, setServiceId] = useState(existingEmail.serviceId);
   const [templateId, setTemplateId] = useState(existingEmail.templateId);
   const [publicKey, setPublicKey] = useState(existingEmail.publicKey);
+  const [geminiKey, setGeminiKey] = useState(() => getStoredGeminiApiKey());
 
   const [fbJson, setFbJson] = useState(
     existingCustomFb ? JSON.stringify(existingCustomFb, null, 2) : ""
@@ -180,6 +182,41 @@ export function SettingsModal({
                   Sign in with Google
                 </button>
               )}
+            </div>
+          </section>
+
+          {/* Gemini Vision API Key (Client-side Vercel fallback) */}
+          <section className="p-4 rounded-xl bg-[#FEF3C7]/45 border border-[#D97706]/30 space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#17261A]">
+              <Sparkles className="w-4 h-4 text-[#D97706]" />
+              <span>Gemini Vision AI Key (Vercel Fallback)</span>
+            </div>
+            <p className="text-xs text-[#506154]">
+              Used directly from the browser if <code>/api/evaluate-produce</code> returns 404/500 on
+              Vercel (or set <code>VITE_GEMINI_API_KEY</code> in Vercel env vars).
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={geminiKey}
+                onChange={(e) => setGeminiKey(e.target.value)}
+                placeholder="AIzaSy..."
+                className="flex-1 min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-xs focus:outline-none focus:border-[#1B5E20]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  saveStoredGeminiApiKey(geminiKey);
+                  setStatusMsg(
+                    geminiKey.trim()
+                      ? "Gemini Vision API key saved for browser fallback."
+                      : "Cleared stored Gemini API key (using env var / backend)."
+                  );
+                }}
+                className="px-4 min-h-[40px] rounded-lg bg-[#1B5E20] text-white text-xs font-semibold cursor-pointer shrink-0"
+              >
+                Save Key
+              </button>
             </div>
           </section>
 

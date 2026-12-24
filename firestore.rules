@@ -92,7 +92,7 @@ service cloud.firestore {
         && data.farmerPhone is string && data.farmerPhone.size() <= 20
         && data.location is string && data.location.size() >= 1 && data.location.size() <= 120
         && data.cropName is string && data.cropName.size() >= 1 && data.cropName.size() <= 80
-        && data.category is string && data.category in ['Vegetable', 'Fruit', 'Grain', 'Leafy Greens', 'Spice / Root']
+        && data.category is string && data.category in ['Vegetable', 'Fruit', 'Grain', 'Leafy Greens', 'Spice / Root', 'Cash Crop / Cotton', 'Pulse / Legume']
         && data.quantityKg is number && data.quantityKg >= 0 && data.quantityKg <= 100000
         && data.imageUrl is string && data.imageUrl.size() <= 2048
         && data.imageUrl.matches('^(https?://|/src/|data:image/).*')
@@ -198,7 +198,8 @@ service cloud.firestore {
         && isValidId(data.notificationId)
         && data.eventType is string && data.eventType in [
           'farmer_registered', 'farmer_login', 'buyer_registered', 'buyer_login',
-          'phone_link_requested', 'listing_verified', 'photo_rejected', 'order_created', 'chat_message'
+          'phone_link_requested', 'listing_verified', 'photo_rejected', 'order_created',
+          'chat_message', 'agro_twin_analyzed', 'farm_visit_booked', 'farm_visit_updated'
         ]
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500
         && data.recipientEmail == 'chitlashivateja8099@gmail.com'
@@ -395,6 +396,40 @@ service cloud.firestore {
         && isValidMailItem(incoming())
         && incoming().createdAt == request.time;
       allow update, delete: if isAdmin() && isValidId(mailId);
+    }
+
+    match /agro_twins/{twinId} {
+      allow get: if isValidId(twinId);
+      allow list: if true;
+      allow create: if isVerifiedUser()
+        && isValidId(twinId)
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isVerifiedUser()
+        && isValidId(twinId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerifiedUser()
+        && isValidId(twinId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    match /farm_visits/{visitId} {
+      allow get: if isVerifiedUser() && isValidId(visitId) && (
+        existing().buyerUid == request.auth.uid ||
+        existing().farmerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerifiedUser() && (
+        existing().buyerUid == request.auth.uid ||
+        existing().farmerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(visitId)
+        && incoming().buyerUid == request.auth.uid;
+      allow update: if isVerifiedUser()
+        && isValidId(visitId)
+        && (existing().farmerUid == request.auth.uid || existing().buyerUid == request.auth.uid || isAdmin());
+      allow delete: if isAdmin() && isValidId(visitId);
     }
   }
 }

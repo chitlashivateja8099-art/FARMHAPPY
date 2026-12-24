@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
+  CalendarCheck,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -11,24 +12,42 @@ import {
   Search,
   ShieldCheck,
   ShoppingBag,
+  Store,
   UserCheck,
 } from "lucide-react";
 import { DEMO_BUYER_SEED, HERO_BANNER_IMAGE } from "../data/initialListings";
-import type { BuyerProfile, ProduceCategory, ProduceListing } from "../types";
-import { makeSafeId } from "../utils/security";
+import type {
+  AgroTwinReport,
+  BuyerProfile,
+  ChatMessage,
+  FarmerProfile,
+  FarmVisitRequest,
+  OrderRecord,
+  ProduceCategory,
+  ProduceListing,
+} from "../types";
+import { formatInr, makeSafeId } from "../utils/security";
+import { FarmVisitTab } from "./FarmVisitTab";
 import { ProduceImage } from "./ProduceImage";
+
+type BuyerSubTab = "marketplace" | "visits" | "orders";
 
 interface CustomerModeProps {
   currentBuyer: BuyerProfile | null;
   authUid: string;
+  farmers: FarmerProfile[];
   listings: ProduceListing[];
-  ordersCount: number;
+  orders: OrderRecord[];
+  messages: ChatMessage[];
+  agroTwins: AgroTwinReport[];
+  farmVisits: FarmVisitRequest[];
   messageCounts: Record<string, number>;
   onRegisterBuyer: (buyer: BuyerProfile) => Promise<void>;
   onLogoutBuyer: () => void;
   onOpenChat: (listing: ProduceListing) => void;
   onOpenReserve: (listing: ProduceListing) => void;
   onOpenOrders: () => void;
+  onBookFarmVisit: (visit: FarmVisitRequest) => Promise<void>;
   onSwitchToFarmer: () => void;
 }
 
@@ -39,6 +58,8 @@ const CATEGORIES: Array<"All" | ProduceCategory> = [
   "Leafy Greens",
   "Spice / Root",
   "Grain",
+  "Cash Crop / Cotton",
+  "Pulse / Legume",
 ];
 
 function formatTime(iso: string): string {
@@ -52,16 +73,22 @@ function formatTime(iso: string): string {
 export function CustomerMode({
   currentBuyer,
   authUid,
+  farmers,
   listings,
-  ordersCount,
+  orders,
+  messages,
+  agroTwins,
+  farmVisits,
   messageCounts,
   onRegisterBuyer,
   onLogoutBuyer,
   onOpenChat,
   onOpenReserve,
   onOpenOrders,
+  onBookFarmVisit,
   onSwitchToFarmer,
 }: CustomerModeProps) {
+  const [activeTab, setActiveTab] = useState<BuyerSubTab>("marketplace");
   const [selectedCategory, setSelectedCategory] = useState<"All" | ProduceCategory>("All");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -82,6 +109,11 @@ export function CustomerMode({
       return catOk && qOk;
     });
   }, [listings, selectedCategory, searchQuery]);
+
+  const chatListings = useMemo(
+    () => listings.filter((l) => messages.some((m) => m.listingId === l.listingId)),
+    [listings, messages]
+  );
 
   const handleBuyerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -114,366 +146,544 @@ export function CustomerMode({
   };
 
   return (
-    <main className="pb-16">
-      {/* Buyer Identity / Quick Login Strip */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-5">
-        {currentBuyer ? (
-          <div className="bg-[#FFFFFF] border border-[#E5E0D5] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-2 text-[#17261A]">
-              <UserCheck className="w-4 h-4 text-[#1B5E20]" />
-              <span className="font-semibold">{currentBuyer.fullName}</span>
-              <span aria-hidden="true" className="text-[#C9C3B4]">·</span>
-              <span className="text-[#506154]">{currentBuyer.email}</span>
-            </div>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={onOpenOrders}
-                className="font-semibold text-[#1B5E20] hover:underline inline-flex items-center gap-1 cursor-pointer tabular-nums"
-              >
-                <ShoppingBag className="w-3.5 h-3.5" />
-                Orders ({ordersCount})
-              </button>
-              <button
-                type="button"
-                onClick={onLogoutBuyer}
-                className="text-[#506154] hover:text-[#17261A] inline-flex items-center gap-1 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Switch
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="bg-[#FFFFFF] border border-[#E5E0D5] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-xs text-[#506154]">
-              <span className="font-semibold text-[#17261A]">Buyer account:</span> Sign in to
-              reserve produce & receive direct farmer chat replies.
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleDemoBuyer}
-                className="px-3.5 min-h-[38px] rounded-lg bg-[#EBF5EC] text-[#1B5E20] text-xs font-semibold hover:bg-[#DCF0DE] transition-colors cursor-pointer whitespace-nowrap"
-              >
-                Demo Buyer Login
-              </button>
-              <button
-                type="button"
-                onClick={() => setRegOpen((v) => !v)}
-                className="px-3.5 min-h-[38px] rounded-lg border border-[#D8D3C6] text-[#17261A] text-xs font-medium hover:border-[#1B5E20] cursor-pointer whitespace-nowrap"
-              >
-                Register Buyer
-              </button>
-              <button
-                type="button"
-                onClick={onOpenOrders}
-                className="px-3 min-h-[38px] text-xs font-medium text-[#506154] hover:text-[#17261A] tabular-nums cursor-pointer"
-              >
-                Orders ({ordersCount})
-              </button>
-            </div>
-          </div>
-        )}
-
-        {!currentBuyer && regOpen && (
-          <form
-            onSubmit={handleBuyerSubmit}
-            className="mt-3 bg-[#FFFFFF] border border-[#E5E0D5] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
-          >
-            <div>
-              <label htmlFor="b-name" className="block text-xs font-medium text-[#506154] mb-1">
-                Full Name
-              </label>
-              <input
-                id="b-name"
-                type="text"
-                required
-                value={buyerName}
-                onChange={(e) => setBuyerName(e.target.value)}
-                placeholder="Your full name"
-                className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-              />
-            </div>
-            <div>
-              <label htmlFor="b-email" className="block text-xs font-medium text-[#506154] mb-1">
-                Email Address
-              </label>
-              <input
-                id="b-email"
-                type="email"
-                required
-                value={buyerEmail}
-                onChange={(e) => setBuyerEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-              />
-            </div>
-            <button
-              type="submit"
-              className="min-h-[42px] px-4 rounded-lg bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold cursor-pointer"
-            >
-              Complete Registration
-            </button>
-          </form>
-        )}
-      </section>
-
-      {/* Hero Split */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-8 pb-10 sm:pb-12">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          <div className="lg:col-span-5 flex flex-col justify-center space-y-5">
-            <p className="text-xs font-medium text-[#1B5E20] tracking-wide">
-              Direct From Verified Farms to Your Home
-            </p>
-            <h1 className="font-display text-4xl sm:text-5xl font-semibold text-[#17261A] tracking-tight leading-[1.08]">
-              Fresh daily harvests from Aadhaar-verified farmers
-            </h1>
-            <p className="text-base text-[#506154] leading-relaxed max-w-lg">
-              Every listing is photo-verified today for sharpness, edibility, and fair ₹/kg pricing.
-              Chat directly with growers or reserve farm-fresh produce for pickup and local delivery.
-            </p>
-            <div className="flex flex-wrap items-center gap-4 pt-1">
-              <button
-                type="button"
-                onClick={() =>
-                  document.getElementById("happyfarm-grid")?.scrollIntoView({ behavior: "smooth" })
-                }
-                className="px-6 min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center gap-2 transition-colors cursor-pointer"
-              >
-                Explore Verified Harvest
-                <ArrowDown className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={onSwitchToFarmer}
-                className="text-sm font-medium text-[#17261A] hover:text-[#1B5E20] underline underline-offset-4 cursor-pointer"
-              >
-                Sell as a Verified Farmer
-              </button>
-            </div>
-          </div>
-
-          <div className="lg:col-span-7">
-            <div className="relative h-64 sm:h-80 lg:h-full lg:min-h-[360px] rounded-2xl overflow-hidden bg-[#EFECE3] border border-[#E5E0D5]">
-              <ProduceImage
-                src={HERO_BANNER_IMAGE}
-                alt="HappyFarm verified morning harvest"
-                className="w-full h-full object-cover"
-              />
-              <div className="absolute inset-x-0 bottom-0 p-5 bg-gradient-to-t from-black/70 via-black/30 to-transparent">
-                <p className="text-xs font-medium text-white/95">
-                  HappyFarm · Direct From Verified Farms to Your Home
-                </p>
+    <div className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#E0F2FE]/80 via-[#F0F9FF] to-[#FFFFFF]">
+      <main className="pb-16">
+        {/* Buyer Identity / Quick Login Strip — Royal Ocean Blue & Sky Cyan */}
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 space-y-4">
+          {currentBuyer ? (
+            <div className="bg-white border border-[#0284C7]/30 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs">
+              <div className="flex flex-wrap items-center gap-2 text-[#0C2D48]">
+                <UserCheck className="w-4 h-4 text-[#0284C7]" />
+                <span className="font-semibold">{currentBuyer.fullName}</span>
+                <span aria-hidden="true" className="text-[#BAE6FD]">·</span>
+                <span className="text-[#335C7A]">{currentBuyer.email}</span>
+                <span className="px-2 py-0.5 rounded-full bg-[#E0F2FE] text-[#0F4C81] text-[10px] font-bold">
+                  Buyer Portal
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={onOpenOrders}
+                  className="font-semibold text-[#0F4C81] hover:underline inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                >
+                  <ShoppingBag className="w-3.5 h-3.5 text-[#0284C7]" />
+                  Orders ({orders.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogoutBuyer}
+                  className="text-[#335C7A] hover:text-[#0C2D48] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Switch
+                </button>
               </div>
             </div>
-          </div>
-        </div>
-      </section>
+          ) : (
+            <div className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="text-xs text-[#335C7A]">
+                <span className="font-semibold text-[#0F4C81]">Buyer Portal:</span> Sign in to
+                reserve verified produce, book farm visits &amp; chat directly with farmers.
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDemoBuyer}
+                  className="px-3.5 min-h-[38px] rounded-lg bg-[#E0F2FE] text-[#0F4C81] text-xs font-semibold hover:bg-[#BAE6FD] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Demo Buyer Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegOpen((v) => !v)}
+                  className="px-3.5 min-h-[38px] rounded-lg border border-[#0284C7]/40 text-[#0F4C81] text-xs font-semibold hover:bg-[#F0F9FF] cursor-pointer whitespace-nowrap"
+                >
+                  Register Buyer
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenOrders}
+                  className="px-3 min-h-[38px] text-xs font-medium text-[#335C7A] hover:text-[#0F4C81] tabular-nums cursor-pointer"
+                >
+                  Orders ({orders.length})
+                </button>
+              </div>
+            </div>
+          )}
 
-      {/* Filter & Search Toolbar */}
-      <section
-        id="happyfarm-grid"
-        className="max-w-7xl mx-auto px-4 sm:px-6 pt-4 pb-6 border-t border-[#E5E0D5]"
-      >
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-          <div>
-            <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#17261A]">
-              Live verified marketplace
-            </h2>
-            <p className="text-sm text-[#506154] mt-1 tabular-nums">
-              Showing {filtered.length} of {listings.length} verified farm batches
-            </p>
-          </div>
-          <div className="relative w-full md:w-72">
-            <Search className="w-4 h-4 text-[#506154] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search crop, farmer, or town…"
-              className="w-full min-h-[44px] pl-10 pr-4 bg-[#FFFFFF] border border-[#D8D3C6] rounded-xl text-sm focus:outline-none focus:border-[#1B5E20]"
-            />
-          </div>
-        </div>
-
-        <div className="mt-5 flex items-center gap-2 overflow-x-auto pb-1">
-          {CATEGORIES.map((category) => {
-            const active = selectedCategory === category;
-            return (
+          {!currentBuyer && regOpen && (
+            <form
+              onSubmit={handleBuyerSubmit}
+              className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end shadow-xs"
+            >
+              <div>
+                <label htmlFor="b-name" className="block text-xs font-medium text-[#335C7A] mb-1">
+                  Full Name
+                </label>
+                <input
+                  id="b-name"
+                  type="text"
+                  required
+                  value={buyerName}
+                  onChange={(e) => setBuyerName(e.target.value)}
+                  placeholder="Your full name"
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                />
+              </div>
+              <div>
+                <label htmlFor="b-email" className="block text-xs font-medium text-[#335C7A] mb-1">
+                  Email Address
+                </label>
+                <input
+                  id="b-email"
+                  type="email"
+                  required
+                  value={buyerEmail}
+                  onChange={(e) => setBuyerEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                />
+              </div>
               <button
-                key={category}
-                type="button"
-                onClick={() => setSelectedCategory(category)}
-                className={`px-4 min-h-[38px] text-xs sm:text-sm font-medium rounded-lg border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  active
-                    ? "bg-[#1B5E20] text-white border-[#1B5E20]"
-                    : "bg-[#FFFFFF] text-[#506154] border-[#E5E0D5] hover:text-[#17261A]"
-                }`}
+                type="submit"
+                className="min-h-[42px] px-4 rounded-lg bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold cursor-pointer"
               >
-                {category}
+                Complete Registration
               </button>
-            );
-          })}
-        </div>
-      </section>
+            </form>
+          )}
 
-      {/* Listings Grid */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {filtered.map((item) => {
-            const isSafe = item.edibilityStatus === "Safe & Healthy to Eat";
-            const isSoldOut = item.quantityKg <= 0 || item.status === "sold_out";
-            const expanded = expandedId === item.listingId;
-            const msgCount = messageCounts[item.listingId] || 0;
-            const diff = item.farmerPricePerKg - item.estimatedPricePerKg;
+          {/* Buyer Portal 3 Clean Sub-Tabs */}
+          <nav
+            aria-label="Buyer Portal Sections"
+            className="flex items-center gap-2 overflow-x-auto p-1.5 bg-white border border-[#0284C7]/25 rounded-2xl shadow-xs"
+          >
+            {(
+              [
+                { id: "marketplace", label: "Fresh Marketplace", Icon: Store },
+                {
+                  id: "visits",
+                  label: `Book a Farm Visit${farmVisits.length > 0 ? ` (${farmVisits.length})` : ""}`,
+                  Icon: CalendarCheck,
+                },
+                {
+                  id: "orders",
+                  label: `My Orders & Chats (${orders.length})`,
+                  Icon: ShoppingBag,
+                },
+              ] as Array<{ id: BuyerSubTab; label: string; Icon: typeof Store }>
+            ).map(({ id, label, Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={`px-4 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-all ${
+                    active
+                      ? "bg-[#0F4C81] text-white shadow-sm ring-1 ring-[#0EA5E9]/70"
+                      : "text-[#0C2D48] hover:bg-[#E0F2FE]"
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 ${active ? "text-[#38BDF8]" : "text-[#0284C7]"}`} />
+                  {label}
+                </button>
+              );
+            })}
+          </nav>
+        </section>
 
-            return (
-              <article
-                key={item.listingId}
-                className="bg-[#FFFFFF] border border-[#E5E0D5] rounded-2xl overflow-hidden flex flex-col transition-transform duration-150 hover:-translate-y-0.5 hover:shadow-sm"
-              >
-                <div className="relative aspect-[4/3] w-full bg-[#EFECE3] overflow-hidden shrink-0">
-                  <ProduceImage
-                    src={item.imageUrl}
-                    alt={`${item.cropName} from ${item.farmerName}`}
-                    className="w-full h-full object-cover"
-                  />
-                  <div className="absolute inset-x-0 top-0 p-3 flex items-center justify-between bg-gradient-to-b from-black/55 to-transparent">
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#1B5E20]/95 text-white text-[11px] font-medium">
-                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                      Live Verified Today
-                    </span>
-                    <span className="text-[11px] font-medium text-white/95 tabular-nums">
-                      {formatTime(item.createdAt)}
-                    </span>
-                  </div>
+        {activeTab === "visits" && (
+          <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-6">
+            <FarmVisitTab
+              currentBuyer={currentBuyer}
+              authUid={authUid}
+              farmers={farmers}
+              listings={listings}
+              agroTwins={agroTwins}
+              farmVisits={farmVisits}
+              onBookVisit={onBookFarmVisit}
+            />
+          </section>
+        )}
+
+        {activeTab === "orders" && (
+          <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-6 grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* Orders List */}
+            <div className="bg-white border border-[#BAE6FD] rounded-2xl p-5 space-y-4 shadow-xs">
+              <h2 className="font-display text-xl font-semibold text-[#0C2D48] flex items-center gap-2">
+                <ShoppingBag className="w-5 h-5 text-[#0284C7]" />
+                My Confirmed Orders ({orders.length})
+              </h2>
+              {orders.length === 0 ? (
+                <div className="py-10 text-center space-y-2">
+                  <ShoppingBag className="w-8 h-8 text-[#0284C7]/40 mx-auto" />
+                  <p className="text-sm font-medium text-[#0C2D48]">No orders placed yet</p>
+                  <p className="text-xs text-[#335C7A]">
+                    Browse Fresh Marketplace to reserve verified produce directly from farms.
+                  </p>
                 </div>
-
-                <div className="p-5 flex-1 flex flex-col gap-3.5">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2 text-xs text-[#506154]">
-                      <span>{item.category}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">
-                        {isSoldOut ? "Sold out" : `${item.quantityKg} kg left`}
+              ) : (
+                <div className="space-y-3">
+                  {orders.map((order) => (
+                    <div
+                      key={order.orderId}
+                      className="p-3.5 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] flex items-center gap-3"
+                    >
+                      <div className="w-14 h-14 rounded-lg overflow-hidden bg-[#E0F2FE] shrink-0">
+                        <ProduceImage
+                          src={order.imageUrl}
+                          alt={order.cropName}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-[11px] font-semibold text-[#0284C7] inline-flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Paid · #
+                          {order.orderId.slice(-5).toUpperCase()}
+                        </p>
+                        <h3 className="font-display text-base font-semibold text-[#0C2D48] truncate">
+                          {order.quantityKg} kg {order.cropName}
+                        </h3>
+                        <p className="text-xs text-[#335C7A] tabular-nums">
+                          {order.farmerName} ·{" "}
+                          {order.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
+                        </p>
+                      </div>
+                      <span className="text-sm font-bold text-[#0F4C81] tabular-nums shrink-0">
+                        {formatInr(order.totalPrice)}
                       </span>
                     </div>
-                    <h3 className="font-display text-xl font-semibold text-[#17261A]">
-                      {item.cropName}
-                    </h3>
-                    <div className="text-xs text-[#506154] space-y-0.5 pt-0.5">
-                      <p className="font-medium text-[#17261A] flex items-center gap-1.5">
-                        <span>{item.farmerName}</span>
-                        {item.aadhaarVerified && (
-                          <span className="inline-flex items-center gap-1 text-[11px] text-[#1B5E20] font-medium">
-                            · <ShieldCheck className="w-3 h-3" /> Aadhaar Verified Farmer
-                          </span>
-                        )}
-                      </p>
-                      <p className="inline-flex items-center gap-1.5 tabular-nums">
-                        <Phone className="w-3 h-3" />
-                        <span>{item.farmerPhone}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{item.location}</span>
-                      </p>
-                    </div>
-                  </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
-                  {/* AI Health Score */}
-                  <div
-                    className={`px-3 py-2 rounded-lg border flex items-center gap-2 text-xs font-medium ${
-                      isSafe
-                        ? "bg-[#EBF5EC] border-[#1B5E20]/20 text-[#1B5E20]"
-                        : "bg-[#FEF7E6] border-[#B45309]/25 text-[#92400E]"
-                    }`}
-                  >
-                    {isSafe ? (
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    ) : (
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                    )}
-                    <span className="tabular-nums">
-                      {item.healthScore}% Fresh · {item.edibilityStatus}
-                    </span>
-                  </div>
+            {/* Active Farmer Chats */}
+            <div className="bg-white border border-[#BAE6FD] rounded-2xl p-5 space-y-4 shadow-xs">
+              <h2 className="font-display text-xl font-semibold text-[#0C2D48] flex items-center gap-2">
+                <MessageSquare className="w-5 h-5 text-[#0284C7]" />
+                Farmer Chats ({chatListings.length})
+              </h2>
+              {chatListings.length === 0 ? (
+                <div className="py-10 text-center space-y-2">
+                  <MessageSquare className="w-8 h-8 text-[#0284C7]/40 mx-auto" />
+                  <p className="text-sm font-medium text-[#0C2D48]">No conversations yet</p>
+                  <p className="text-xs text-[#335C7A]">
+                    Tap Chat on any marketplace listing to talk directly with the grower.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-[#E0F2FE]">
+                  {chatListings.map((item) => {
+                    const thread = messages.filter((m) => m.listingId === item.listingId);
+                    const last = thread[thread.length - 1];
+                    return (
+                      <div key={item.listingId} className="py-3.5 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-11 h-11 rounded-lg overflow-hidden bg-[#E0F2FE] shrink-0">
+                            <ProduceImage
+                              src={item.imageUrl}
+                              alt={item.cropName}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-[#0C2D48] truncate">
+                              {item.cropName} · {item.farmerName}
+                            </p>
+                            {last && (
+                              <p className="text-xs text-[#335C7A] truncate">
+                                <strong>{last.senderName}:</strong> {last.text}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onOpenChat(item)}
+                          className="px-3.5 min-h-[38px] rounded-xl bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-xs font-semibold shrink-0 cursor-pointer"
+                        >
+                          Open ({thread.length})
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
 
-                  {/* Pricing Comparison */}
-                  <div className="pt-3 border-t border-[#EFECE3] flex items-end justify-between gap-3">
-                    <div>
-                      <p className="text-[11px] text-[#506154]">Farmer’s price</p>
-                      <p className="text-2xl font-semibold text-[#17261A] tabular-nums leading-tight">
-                        ₹{item.farmerPricePerKg}
-                        <span className="text-xs font-normal text-[#506154]">/kg</span>
-                      </p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-[11px] text-[#506154]">AI fair price</p>
-                      <p className="text-xs font-medium text-[#17261A] tabular-nums">
-                        ₹{item.estimatedPriceMin}–₹{item.estimatedPriceMax}/kg
-                      </p>
-                      <p
-                        className={`text-[11px] font-medium tabular-nums ${
-                          diff <= 0 ? "text-[#1B5E20]" : "text-[#92400E]"
-                        }`}
-                      >
-                        {diff < 0
-                          ? `₹${Math.abs(diff)} below avg`
-                          : diff === 0
-                            ? "Matches fair avg"
-                            : `₹${diff} above avg`}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Visual Inspection Accordion */}
-                  <div>
+        {activeTab === "marketplace" && (
+          <>
+            {/* Hero Split — Distinct Royal Blue & Sky Cyan Palette */}
+            <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-8 pb-10 sm:pb-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+                <div className="lg:col-span-5 flex flex-col justify-center space-y-5">
+                  <p className="inline-flex self-start items-center gap-1.5 px-3 py-1 rounded-full bg-[#E0F2FE] border border-[#0284C7]/25 text-xs font-bold text-[#0F4C81] tracking-wide">
+                    Buyer Marketplace · Direct &amp; Verified
+                  </p>
+                  <h1 className="font-display text-4xl sm:text-5xl font-semibold text-[#0C2D48] tracking-tight leading-[1.08]">
+                    Fresh daily harvests from Aadhaar-verified farmers
+                  </h1>
+                  <p className="text-base text-[#335C7A] leading-relaxed max-w-lg">
+                    Every listing is AI photo-verified for quality, cleanliness, and fair ₹/kg mandi
+                    pricing. Order directly, chat with growers, or book an in-person farm visit.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={() => setExpandedId(expanded ? null : item.listingId)}
-                      className="w-full flex items-center justify-between text-xs text-[#506154] hover:text-[#17261A] py-1 cursor-pointer"
+                      onClick={() =>
+                        document.getElementById("happyfarm-grid")?.scrollIntoView({ behavior: "smooth" })
+                      }
+                      className="px-6 min-h-[48px] bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold rounded-xl inline-flex items-center gap-2 transition-colors cursor-pointer shadow-sm"
                     >
-                      <span>{item.grade} · {item.shelfLifeNote}</span>
-                      {expanded ? (
-                        <ChevronUp className="w-4 h-4 shrink-0" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 shrink-0" />
-                      )}
-                    </button>
-                    {expanded && (
-                      <ul className="mt-2 p-3 rounded-lg bg-[#FAF7F0] border border-[#EFECE3] space-y-1.5 text-xs text-[#2D4432]">
-                        {item.visualSummary.map((pt, i) => (
-                          <li key={i}>• {pt}</li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-
-                  <div className="mt-auto pt-2 grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => onOpenChat(item)}
-                      className="min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] hover:border-[#1B5E20] text-[#17261A] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5 text-[#1B5E20]" />
-                      Chat{msgCount > 0 ? ` (${msgCount})` : ""}
+                      Explore Harvest
+                      <ArrowDown className="w-4 h-4 text-[#38BDF8]" />
                     </button>
                     <button
                       type="button"
-                      disabled={isSoldOut}
-                      onClick={() => onOpenReserve(item)}
-                      className="min-h-[44px] px-3 rounded-xl bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      onClick={() => setActiveTab("visits")}
+                      className="px-5 min-h-[48px] bg-[#E0F2FE] hover:bg-[#BAE6FD] border border-[#0284C7]/35 text-[#0F4C81] text-sm font-semibold rounded-xl inline-flex items-center gap-2 cursor-pointer"
                     >
-                      <ShoppingBag className="w-3.5 h-3.5" />
-                      {isSoldOut ? "Sold Out" : "Buy / Reserve"}
+                      <CalendarCheck className="w-4 h-4 text-[#0284C7]" />
+                      Book a Farm Visit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onSwitchToFarmer}
+                      className="text-xs font-semibold text-[#335C7A] hover:text-[#0F4C81] underline underline-offset-4 cursor-pointer"
+                    >
+                      Sell as a Farmer
                     </button>
                   </div>
                 </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-    </main>
+
+                <div className="lg:col-span-7">
+                  <div className="relative h-64 sm:h-80 lg:h-full lg:min-h-[360px] rounded-2xl overflow-hidden bg-[#E0F2FE] border border-[#0284C7]/25 shadow-sm">
+                    <ProduceImage
+                      src={HERO_BANNER_IMAGE}
+                      alt="HappyFarm verified morning harvest"
+                      className="w-full h-full object-cover"
+                    />
+                    <div className="absolute inset-x-0 bottom-0 p-5 bg-gradient-to-t from-[#0F4C81]/90 via-[#0F4C81]/40 to-transparent">
+                      <p className="text-xs font-semibold text-[#E0F2FE]">
+                        HappyFarm Buyer Portal · Verified Farm-to-Home Freshness
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Filter & Search Toolbar */}
+            <section
+              id="happyfarm-grid"
+              className="max-w-7xl mx-auto px-4 sm:px-6 pt-6 pb-6 border-t border-[#BAE6FD]"
+            >
+              <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#0C2D48]">
+                    Live verified marketplace
+                  </h2>
+                  <p className="text-sm text-[#335C7A] mt-1 tabular-nums">
+                    Showing {filtered.length} of {listings.length} verified crop &amp; produce batches
+                  </p>
+                </div>
+                <div className="relative w-full md:w-72">
+                  <Search className="w-4 h-4 text-[#0284C7] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search crop, cotton, farmer…"
+                    className="w-full min-h-[44px] pl-10 pr-4 bg-white border border-[#BAE6FD] rounded-xl text-sm focus:outline-none focus:border-[#0284C7]"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-5 flex items-center gap-2 overflow-x-auto pb-1">
+                {CATEGORIES.map((category) => {
+                  const active = selectedCategory === category;
+                  return (
+                    <button
+                      key={category}
+                      type="button"
+                      onClick={() => setSelectedCategory(category)}
+                      className={`px-4 min-h-[38px] text-xs sm:text-sm font-medium rounded-xl border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        active
+                          ? "bg-[#0F4C81] text-white border-[#0F4C81] shadow-xs"
+                          : "bg-white text-[#335C7A] border-[#BAE6FD] hover:text-[#0F4C81] hover:bg-[#E0F2FE]/60"
+                      }`}
+                    >
+                      {category}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Listings Grid */}
+            <section className="max-w-7xl mx-auto px-4 sm:px-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {filtered.map((item) => {
+                  const isSafe = item.edibilityStatus === "Safe & Healthy to Eat";
+                  const isSoldOut = item.quantityKg <= 0 || item.status === "sold_out";
+                  const expanded = expandedId === item.listingId;
+                  const msgCount = messageCounts[item.listingId] || 0;
+                  const diff = item.farmerPricePerKg - item.estimatedPricePerKg;
+
+                  return (
+                    <article
+                      key={item.listingId}
+                      className="bg-white border border-[#BAE6FD] rounded-2xl overflow-hidden flex flex-col transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md hover:border-[#0284C7]/60"
+                    >
+                      <div className="relative aspect-[4/3] w-full bg-[#E0F2FE] overflow-hidden shrink-0">
+                        <ProduceImage
+                          src={item.imageUrl}
+                          alt={`${item.cropName} from ${item.farmerName}`}
+                          className="w-full h-full object-cover"
+                        />
+                        <div className="absolute inset-x-0 top-0 p-3 flex items-center justify-between bg-gradient-to-b from-[#0F4C81]/75 to-transparent">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0F4C81]/95 text-[#E0F2FE] text-[11px] font-semibold">
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#38BDF8]" />
+                            Live Verified Today
+                          </span>
+                          <span className="text-[11px] font-medium text-white/95 tabular-nums">
+                            {formatTime(item.createdAt)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="p-5 flex-1 flex flex-col gap-3.5">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 text-xs text-[#0284C7] font-medium">
+                            <span>{item.category}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums text-[#335C7A]">
+                              {isSoldOut ? "Sold out" : `${item.quantityKg} kg left`}
+                            </span>
+                          </div>
+                          <h3 className="font-display text-xl font-semibold text-[#0C2D48]">
+                            {item.cropName}
+                          </h3>
+                          <div className="text-xs text-[#335C7A] space-y-0.5 pt-0.5">
+                            <p className="font-medium text-[#0C2D48] flex items-center gap-1.5 flex-wrap">
+                              <span>{item.farmerName}</span>
+                              {item.aadhaarVerified && (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-[#0284C7] font-semibold">
+                                  · <ShieldCheck className="w-3 h-3" /> Verified Farmer
+                                </span>
+                              )}
+                            </p>
+                            <p className="inline-flex items-center gap-1.5 tabular-nums">
+                              <Phone className="w-3 h-3 text-[#0284C7]" />
+                              <span>{item.farmerPhone}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{item.location}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* AI Health Score */}
+                        <div
+                          className={`px-3 py-2 rounded-lg border flex items-center gap-2 text-xs font-semibold ${
+                            isSafe
+                              ? "bg-[#E0F2FE] border-[#0284C7]/25 text-[#0F4C81]"
+                              : "bg-[#FEF7E6] border-[#B45309]/25 text-[#92400E]"
+                          }`}
+                        >
+                          {isSafe ? (
+                            <CheckCircle2 className="w-4 h-4 shrink-0 text-[#0284C7]" />
+                          ) : (
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                          )}
+                          <span className="tabular-nums">
+                            {item.healthScore}% Quality · {item.edibilityStatus}
+                          </span>
+                        </div>
+
+                        {/* Pricing Comparison */}
+                        <div className="pt-3 border-t border-[#E0F2FE] flex items-end justify-between gap-3">
+                          <div>
+                            <p className="text-[11px] text-[#335C7A]">Farmer’s price</p>
+                            <p className="text-2xl font-bold text-[#0F4C81] tabular-nums leading-tight">
+                              ₹{item.farmerPricePerKg}
+                              <span className="text-xs font-normal text-[#335C7A]">/kg</span>
+                            </p>
+                          </div>
+                          <div className="text-right">
+                            <p className="text-[11px] text-[#335C7A]">AI fair price</p>
+                            <p className="text-xs font-semibold text-[#0C2D48] tabular-nums">
+                              ₹{item.estimatedPriceMin}–₹{item.estimatedPriceMax}/kg
+                            </p>
+                            <p
+                              className={`text-[11px] font-semibold tabular-nums ${
+                                diff <= 0 ? "text-[#0284C7]" : "text-[#92400E]"
+                              }`}
+                            >
+                              {diff < 0
+                                ? `₹${Math.abs(diff)} below avg`
+                                : diff === 0
+                                  ? "Matches fair avg"
+                                  : `₹${diff} above avg`}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Visual Inspection Accordion */}
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedId(expanded ? null : item.listingId)}
+                            className="w-full flex items-center justify-between text-xs text-[#335C7A] hover:text-[#0F4C81] py-1 cursor-pointer"
+                          >
+                            <span>{item.grade} · {item.shelfLifeNote}</span>
+                            {expanded ? (
+                              <ChevronUp className="w-4 h-4 shrink-0" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4 shrink-0" />
+                            )}
+                          </button>
+                          {expanded && (
+                            <ul className="mt-2 p-3 rounded-lg bg-[#F0F9FF] border border-[#BAE6FD] space-y-1.5 text-xs text-[#0C2D48]">
+                              {item.visualSummary.map((pt, i) => (
+                                <li key={i}>• {pt}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+
+                        <div className="mt-auto pt-2 grid grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => onOpenChat(item)}
+                            className="min-h-[44px] px-3 rounded-xl border border-[#0284C7]/35 bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#0F4C81] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5 text-[#0284C7]" />
+                            Chat{msgCount > 0 ? ` (${msgCount})` : ""}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSoldOut}
+                            onClick={() => onOpenReserve(item)}
+                            className="min-h-[44px] px-3 rounded-xl bg-[#0F4C81] hover:bg-[#0A3A63] disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          >
+                            <ShoppingBag className="w-3.5 h-3.5 text-[#38BDF8]" />
+                            {isSoldOut ? "Sold Out" : "Buy / Reserve"}
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+    </div>
   );
 }

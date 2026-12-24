@@ -2,6 +2,7 @@ import { collection, doc, serverTimestamp, setDoc } from "firebase/firestore";
 import {
   CEO_EMAIL,
   type AdminNotification,
+  type CeoAlertConfig,
   type EmailJsConfig,
   type NotificationDeliveryStatus,
   type NotificationEventType,
@@ -15,6 +16,44 @@ import {
 } from "./firebaseClient";
 
 export const EMAILJS_CONFIG_KEY = "happyfarm_emailjs_config_v1";
+export const CEO_ALERT_CONFIG_KEY = "happyfarm_ceo_alert_config_v1";
+
+export function loadCeoAlertConfig(): CeoAlertConfig {
+  try {
+    const raw = window.localStorage.getItem(CEO_ALERT_CONFIG_KEY);
+    if (!raw) {
+      return { ceoMobileNumber: "", webhookUrl: "", browserPushEnabled: false };
+    }
+    const parsed = JSON.parse(raw) as Partial<CeoAlertConfig>;
+    return {
+      ceoMobileNumber: (parsed.ceoMobileNumber || "").trim(),
+      webhookUrl: (parsed.webhookUrl || "").trim(),
+      browserPushEnabled: Boolean(parsed.browserPushEnabled),
+    };
+  } catch {
+    return { ceoMobileNumber: "", webhookUrl: "", browserPushEnabled: false };
+  }
+}
+
+export function saveCeoAlertConfig(cfg: CeoAlertConfig): void {
+  try {
+    window.localStorage.setItem(CEO_ALERT_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function requestBrowserPushPermission(): Promise<boolean> {
+  if (typeof window === "undefined" || !("Notification" in window)) return false;
+  if (Notification.permission === "granted") return true;
+  if (Notification.permission === "denied") return false;
+  try {
+    const result = await Notification.requestPermission();
+    return result === "granted";
+  } catch {
+    return false;
+  }
+}
 
 export function loadEmailJsConfig(): EmailJsConfig {
   try {
@@ -53,6 +92,9 @@ const EVENT_LABELS: Record<NotificationEventType, string> = {
   photo_rejected: "Blurry / Rejected Photo Alert",
   order_created: "New Buyer Order Placed",
   chat_message: "New Farmer-Buyer Chat",
+  agro_twin_analyzed: "AgroTwin 3D Farm Analyzed",
+  farm_visit_booked: "New Farm Visit Booked",
+  farm_visit_updated: "Farm Visit Status Updated",
 };
 
 export interface DispatchEmailAlertInput {
@@ -73,13 +115,17 @@ export async function dispatchAdminEmailAlert(
   const authUser = getActiveAuthUser();
   const actorUid = input.actorUid || authUser?.uid || "local-preview";
   const emailJsCfg = loadEmailJsConfig();
+  const alertCfg = loadCeoAlertConfig();
 
   const detailEntries = Object.entries(input.details).filter(
     ([, value]) => value !== undefined && String(value).trim() !== ""
   );
+  const mobileFooter = alertCfg.ceoMobileNumber
+    ? `\nCEO Mobile Alert Target: ${alertCfg.ceoMobileNumber}`
+    : "";
   const bodyText = `${input.summary}\n\n${detailEntries
     .map(([label, value]) => `${label}: ${value}`)
-    .join("\n")}`;
+    .join("\n")}${mobileFooter}`;
 
   const detailRowsHtml = detailEntries
     .map(
@@ -117,6 +163,7 @@ export async function dispatchAdminEmailAlert(
           user_id: emailJsCfg.publicKey,
           template_params: {
             to_email: recipient,
+            to_mobile: alertCfg.ceoMobileNumber || "",
             subject: safeSubject,
             event_type: EVENT_LABELS[input.eventType],
             summary: input.summary,
@@ -134,6 +181,50 @@ export async function dispatchAdminEmailAlert(
     } catch {
       deliveryStatus = "failed";
       channel = "EmailJS Network Error";
+    }
+  }
+
+  // 1b. Browser Push Notification API (mobile & desktop quick-alert)
+  if (
+    alertCfg.browserPushEnabled &&
+    recipient === CEO_EMAIL &&
+    typeof window !== "undefined" &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      new Notification(safeSubject, {
+        body: input.summary.slice(0, 180),
+        tag: input.eventType,
+      });
+      channel = `${channel} + Push`;
+    } catch {
+      // Ignore notification error on restricted mobile browsers
+    }
+  }
+
+  // 1c. Optional Twilio / WhatsApp / SMS Webhook dispatch
+  if (alertCfg.webhookUrl && recipient === CEO_EMAIL) {
+    try {
+      const webhookResp = await fetch(alertCfg.webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to: alertCfg.ceoMobileNumber,
+          recipientEmail: recipient,
+          eventType: input.eventType,
+          eventLabel: EVENT_LABELS[input.eventType],
+          subject: safeSubject,
+          summary: input.summary,
+          message: bodyText,
+          timestamp,
+        }),
+      });
+      if (webhookResp.ok) {
+        channel = `${channel} + Mobile Webhook`;
+      }
+    } catch {
+      // Non-blocking webhook attempt
     }
   }
 

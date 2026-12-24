@@ -3,9 +3,12 @@ import QRCode from "qrcode";
 import {
   AlertTriangle,
   ArrowRight,
+  Box,
+  CalendarCheck,
   Camera,
   CameraOff,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Image as ImageIcon,
   Lightbulb,
@@ -13,26 +16,35 @@ import {
   LogOut,
   Mail,
   MapPin,
+  MessageSquare,
   Phone,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  ShoppingBag,
   Smartphone,
   SwitchCamera,
   Trash2,
   Upload,
   UserCheck,
+  Users,
   X,
 } from "lucide-react";
 import { DEMO_FARMER_SEED } from "../data/initialListings";
 import { uploadProduceImageToStorage } from "../services/firebaseClient";
+import { evaluateProduceWithAI } from "../services/geminiService";
 import type {
+  AgroTwinReport,
+  ChatMessage,
   FarmerLiveStatus,
   FarmerProfile,
+  FarmVisitRequest,
+  OrderRecord,
   ProduceEvaluationResult,
   ProduceListing,
 } from "../types";
 import {
+  formatInr,
   isValidAadhaar,
   isValidEmail,
   isValidIndianPhone,
@@ -40,15 +52,23 @@ import {
   maskAadhaar,
   normalizeDigits,
   prepareCleanImageForAI,
+  safeParseJsonResponse,
   sha256Hex,
   stampPhotoWithWatermark,
 } from "../utils/security";
+import { AgroTwinPanel } from "./AgroTwinPanel";
 import { ProduceImage } from "./ProduceImage";
+
+type FarmerSubTab = "sell" | "agrotwin" | "visits" | "chats";
 
 interface FarmerModeProps {
   currentFarmer: FarmerProfile | null;
   authUid: string;
   listings: ProduceListing[];
+  orders: OrderRecord[];
+  messages: ChatMessage[];
+  agroTwins: AgroTwinReport[];
+  farmVisits: FarmVisitRequest[];
   onRegisterFarmer: (farmer: FarmerProfile, isDemoLogin?: boolean) => Promise<void>;
   onUpdateFarmerStatus: (farmerId: string, liveStatus: FarmerLiveStatus) => void;
   onLogoutFarmer: () => void;
@@ -56,6 +76,14 @@ interface FarmerModeProps {
   onPublishListing: (listing: ProduceListing) => Promise<void>;
   onDeleteListing: (listingId: string) => void;
   onPhotoRejected: (farmer: FarmerProfile, reason: string) => Promise<void>;
+  onSaveAgroTwin: (report: AgroTwinReport) => Promise<void>;
+  onUpdateFarmVisit: (
+    visitId: string,
+    status: "approved" | "rescheduled",
+    rescheduleDate?: string,
+    rescheduleNote?: string
+  ) => Promise<void>;
+  onOpenChat: (listing: ProduceListing) => void;
   onSwitchToBuyer: () => void;
 }
 
@@ -69,6 +97,10 @@ export function FarmerMode({
   currentFarmer,
   authUid,
   listings,
+  orders,
+  messages,
+  agroTwins,
+  farmVisits,
   onRegisterFarmer,
   onUpdateFarmerStatus,
   onLogoutFarmer,
@@ -76,8 +108,16 @@ export function FarmerMode({
   onPublishListing,
   onDeleteListing,
   onPhotoRejected,
+  onSaveAgroTwin,
+  onUpdateFarmVisit,
+  onOpenChat,
   onSwitchToBuyer,
 }: FarmerModeProps) {
+  const [activeTab, setActiveTab] = useState<FarmerSubTab>("sell");
+  const [rescheduleTargetId, setRescheduleTargetId] = useState<string | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState("");
+  const [rescheduleNote, setRescheduleNote] = useState("");
+
   // Registration state
   const [regName, setRegName] = useState("");
   const [regEmail, setRegEmail] = useState("");
@@ -131,8 +171,9 @@ export function FarmerMode({
     const timer = window.setInterval(async () => {
       try {
         const resp = await fetch(`/api/capture-sessions/${encodeURIComponent(phoneSessionId)}`);
-        if (!resp.ok) return;
-        const data = await resp.json();
+        const parsed = await safeParseJsonResponse<{ status?: string; imageDataUrl?: string }>(resp);
+        if (!parsed.ok || !parsed.data) return;
+        const data = parsed.data;
         if (data?.status === "captured" && data?.imageDataUrl) {
           const clean = await prepareCleanImageForAI(data.imageDataUrl);
           setCleanImageUrl(clean);
@@ -349,22 +390,13 @@ export function FarmerMode({
     setPublishedBanner(null);
 
     try {
-      // Analyze the clean original image FIRST (no watermark overlay interferes with AI clarity check)
-      const resp = await fetch("/api/evaluate-produce", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageBase64: cleanImageUrl,
-          mimeType: "image/jpeg",
-          cropHint: cropHint.trim(),
-          quantityKg: Number(quantityKg) || undefined,
-          location: farmLocation.trim() || currentFarmer.location,
-        }),
+      // Compress to max 800px / JPEG 0.75 + safe text-first JSON parsing + client Gemini fallback
+      const result = await evaluateProduceWithAI({
+        imageDataUrl: cleanImageUrl,
+        cropHint: cropHint.trim(),
+        quantityKg: Number(quantityKg) || undefined,
+        location: farmLocation.trim() || currentFarmer.location,
       });
-      const payload = await resp.json();
-      if (!resp.ok) throw new Error(payload?.error || "Failed to evaluate produce photo.");
-
-      const result = payload as ProduceEvaluationResult;
 
       // Apply the HappyFarm Verified watermark stamp AFTER AI finishes analyzing
       if (result.is_clear) {
@@ -459,20 +491,23 @@ export function FarmerMode({
 
   if (!currentFarmer) {
     return (
-      <main className="max-w-xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
-        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-6 sm:p-8 space-y-6">
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-[#1B5E20] tracking-wide">
-              Farmer Portal · Aadhaar Verified
-            </p>
-            <h1 className="font-display text-3xl font-semibold text-[#17261A]">
-              Sign in or verify your farm
-            </h1>
-            <p className="text-sm text-[#506154] leading-relaxed">
-              Your email is stamped on every uploaded harvest photo. Your 12-digit Aadhaar is masked
-              immediately as <span className="font-medium text-[#17261A] tabular-nums">XXXX-XXXX-1234</span> and hashed.
-            </p>
-          </div>
+      <main className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#EBF5EC] via-[#FAF7F0] to-[#FEF3C7]/35">
+        <div className="max-w-xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
+          <div className="bg-white border border-[#1B5E20]/25 rounded-2xl p-6 sm:p-8 space-y-6 shadow-sm">
+            <div className="space-y-2">
+              <p className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FEF3C7] text-[#B45309] text-xs font-bold tracking-wide">
+                Farmer Portal · Deep Forest & Harvest Gold
+              </p>
+              <h1 className="font-display text-3xl font-semibold text-[#17261A]">
+                Sign in or verify your farm
+              </h1>
+              <p className="text-sm text-[#506154] leading-relaxed">
+                Access AI harvest grading (Cotton, Grains, Fruits, Vegetables), AgroTwin 3D farm
+                prediction, farm visit requests, and direct buyer orders. Your Aadhaar is masked
+                immediately as{" "}
+                <span className="font-medium text-[#17261A] tabular-nums">XXXX-XXXX-1234</span>.
+              </p>
+            </div>
 
           <button
             type="button"
@@ -566,54 +601,113 @@ export function FarmerMode({
               disabled={regLoading}
               className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+              {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />}
               Register & Verify Farm
             </button>
           </form>
+          </div>
         </div>
       </main>
     );
   }
 
   const myListings = listings.filter((l) => l.farmerId === currentFarmer.farmerId);
+  const myListingIds = new Set(myListings.map((l) => l.listingId));
+  const myVisits = farmVisits.filter(
+    (v) => v.farmerId === currentFarmer.farmerId || v.farmerName === currentFarmer.fullName
+  );
+  const pendingVisitsCount = myVisits.filter((v) => v.status === "pending").length;
+  const myOrders = orders.filter(
+    (o) =>
+      o.farmerUid === currentFarmer.ownerUid ||
+      o.farmerName === currentFarmer.fullName ||
+      myListingIds.has(o.listingId)
+  );
+  const myChatListings = myListings.filter((l) =>
+    messages.some((m) => m.listingId === l.listingId)
+  );
+
   const priceMinSlider = evaluation ? Math.max(1, Math.floor(evaluation.estimated_price_min_inr * 0.7)) : 10;
   const priceMaxSlider = evaluation ? Math.max(priceMinSlider + 20, Math.ceil(evaluation.estimated_price_max_inr * 1.3)) : 200;
 
   return (
-    <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
-      {/* Farmer Identity Strip */}
-      <section className="bg-white border border-[#E5E0D5] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <div className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#EBF5EC] via-[#F7F9F4] to-[#FEF3C7]/35">
+    <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+      {/* Farmer Identity Strip — Forest Green & Harvest Gold */}
+      <section className="bg-gradient-to-r from-[#1B5E20] to-[#144A18] text-white border border-[#F59E0B]/40 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
         <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#1B5E20]">
-            <ShieldCheck className="w-4 h-4" />
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#FEF3C7]">
+            <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />
             <span>Verified Farmer</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">Aadhaar {currentFarmer.aadhaarMasked}</span>
             <span aria-hidden="true">·</span>
-            <span className="inline-flex items-center gap-1 text-emerald-700">
-              <span className="w-2 h-2 rounded-full bg-emerald-600" />
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 text-emerald-100">
+              <span className="w-2 h-2 rounded-full bg-[#4ADE80]" />
               {currentFarmer.liveStatus}
             </span>
           </div>
-          <h1 className="font-display text-2xl font-semibold text-[#17261A]">{currentFarmer.fullName}</h1>
-          <div className="flex flex-wrap items-center gap-3 text-xs text-[#506154]">
-            <span className="inline-flex items-center gap-1"><Mail className="w-3.5 h-3.5" />{currentFarmer.email}</span>
-            <span className="inline-flex items-center gap-1 tabular-nums"><Phone className="w-3.5 h-3.5" />{currentFarmer.phoneNumber}</span>
-            <span className="inline-flex items-center gap-1"><MapPin className="w-3.5 h-3.5" />{currentFarmer.location}</span>
+          <h1 className="font-display text-2xl font-semibold text-white">{currentFarmer.fullName}</h1>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-emerald-100/85">
+            <span className="inline-flex items-center gap-1"><Mail className="w-3.5 h-3.5 text-[#FBBF24]" />{currentFarmer.email}</span>
+            <span className="inline-flex items-center gap-1 tabular-nums"><Phone className="w-3.5 h-3.5 text-[#FBBF24]" />{currentFarmer.phoneNumber}</span>
+            <span className="inline-flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-[#FBBF24]" />{currentFarmer.location}</span>
           </div>
         </div>
         <button
           type="button"
           onClick={onLogoutFarmer}
-          className="self-start sm:self-auto px-4 min-h-[40px] rounded-xl border border-[#E5E0D5] text-xs font-medium text-[#506154] hover:text-[#17261A] inline-flex items-center gap-2 cursor-pointer"
+          className="self-start sm:self-auto px-4 min-h-[40px] rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-semibold text-white inline-flex items-center gap-2 cursor-pointer"
         >
           <LogOut className="w-3.5 h-3.5" />
           Switch Farmer
         </button>
       </section>
 
+      {/* Farmer Portal 4 Sub-Tabs */}
+      <nav
+        aria-label="Farmer Portal Sections"
+        className="flex items-center gap-2 overflow-x-auto p-1.5 bg-white border border-[#1B5E20]/20 rounded-2xl shadow-xs"
+      >
+        {(
+          [
+            { id: "sell", label: "Sell Harvest", sub: "AI Photo Grade & Stamp", Icon: Camera },
+            { id: "agrotwin", label: "AgroTwin 3D Farm & Prediction", sub: "Digital Twin", Icon: Box },
+            {
+              id: "visits",
+              label: `Farm Visit Requests${pendingVisitsCount > 0 ? ` (${pendingVisitsCount})` : ""}`,
+              sub: `${myVisits.length} total`,
+              Icon: CalendarCheck,
+            },
+            {
+              id: "chats",
+              label: `Buyer Chats & Orders${myOrders.length > 0 ? ` (${myOrders.length})` : ""}`,
+              sub: `${myChatListings.length} chats`,
+              Icon: MessageSquare,
+            },
+          ] as Array<{ id: FarmerSubTab; label: string; sub: string; Icon: typeof Camera }>
+        ).map(({ id, label, Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`px-4 min-h-[44px] rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-all ${
+                active
+                  ? "bg-[#1B5E20] text-white shadow-sm ring-1 ring-[#F59E0B]/60"
+                  : "text-[#17261A] hover:bg-[#FEF3C7]/60"
+              }`}
+            >
+              <Icon className={`w-4 h-4 ${active ? "text-[#FBBF24]" : "text-[#1B5E20]"}`} />
+              {label}
+            </button>
+          );
+        })}
+      </nav>
+
       {publishedBanner && (
-        <div className="bg-[#EBF5EC] border border-[#1B5E20]/25 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-[#FEF3C7] border border-[#D97706]/35 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 text-sm font-medium text-[#17261A]">
             <CheckCircle2 className="w-5 h-5 text-[#1B5E20] shrink-0" />
             <span>{publishedBanner}</span>
@@ -628,6 +722,246 @@ export function FarmerMode({
         </div>
       )}
 
+      {activeTab === "agrotwin" && (
+        <AgroTwinPanel
+          currentFarmer={currentFarmer}
+          authUid={authUid}
+          savedReports={agroTwins}
+          onSaveReport={onSaveAgroTwin}
+        />
+      )}
+
+      {activeTab === "visits" && (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-2xl font-semibold text-[#17261A]">
+                Farm Visit Requests ({myVisits.length})
+              </h2>
+              <p className="text-xs text-[#506154]">
+                Buyers requesting in-person crop inspections, bulk orders, or family farm tours.
+              </p>
+            </div>
+          </div>
+
+          {myVisits.length === 0 ? (
+            <div className="bg-white border border-[#1B5E20]/20 rounded-2xl p-10 text-center space-y-2">
+              <CalendarCheck className="w-9 h-9 text-[#D97706] mx-auto" />
+              <p className="text-sm font-semibold text-[#17261A]">No farm visit requests yet</p>
+              <p className="text-xs text-[#506154]">
+                When buyers book a visit from the Buyer Portal, approve or reschedule them here.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {myVisits.map((v) => {
+                const isRescheduling = rescheduleTargetId === v.visitId;
+                return (
+                  <article
+                    key={v.visitId}
+                    className="bg-white border border-[#1B5E20]/20 rounded-2xl p-5 space-y-3 shadow-xs"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-bold text-[#D97706]">{v.purpose}</p>
+                        <h3 className="font-display text-lg font-semibold text-[#17261A]">
+                          {v.buyerName}
+                        </h3>
+                        <p className="text-xs text-[#506154]">{v.buyerEmail}</p>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-bold capitalize ${
+                          v.status === "approved"
+                            ? "bg-[#EBF5EC] text-[#1B5E20]"
+                            : v.status === "rescheduled"
+                              ? "bg-[#FEF3C7] text-[#B45309]"
+                              : "bg-amber-100 text-amber-900"
+                        }`}
+                      >
+                        {v.status}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs bg-[#FEF3C7]/45 border border-[#D97706]/25 rounded-xl p-3">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[#17261A] tabular-nums">
+                        <CalendarCheck className="w-3.5 h-3.5 text-[#1B5E20]" />
+                        {v.rescheduleDate || v.preferredDate}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[#17261A]">
+                        <Users className="w-3.5 h-3.5 text-[#D97706]" />
+                        {v.visitorsCount} visitor{v.visitorsCount > 1 ? "s" : ""}
+                      </span>
+                      <span className="col-span-2 inline-flex items-center gap-1.5 text-[#506154]">
+                        <Clock className="w-3.5 h-3.5 text-[#1B5E20]" />
+                        {v.timeSlot}
+                      </span>
+                    </div>
+
+                    {v.notes && (
+                      <p className="text-xs text-[#2D4432] italic">“{v.notes}”</p>
+                    )}
+                    {v.rescheduleNote && (
+                      <p className="text-xs text-[#B45309] font-medium">
+                        Reschedule note: {v.rescheduleNote}
+                      </p>
+                    )}
+
+                    {isRescheduling ? (
+                      <div className="p-3 rounded-xl bg-[#FAF7F0] border border-[#D97706]/30 space-y-2.5">
+                        <input
+                          type="date"
+                          value={rescheduleDate}
+                          onChange={(e) => setRescheduleDate(e.target.value)}
+                          className="w-full min-h-[38px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={rescheduleNote}
+                          onChange={(e) => setRescheduleNote(e.target.value)}
+                          placeholder="Note for buyer (e.g., Afternoon suits better)"
+                          className="w-full min-h-[38px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-xs"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onUpdateFarmVisit(
+                                v.visitId,
+                                "rescheduled",
+                                rescheduleDate || v.preferredDate,
+                                rescheduleNote.trim()
+                              );
+                              setRescheduleTargetId(null);
+                              setRescheduleNote("");
+                            }}
+                            className="flex-1 min-h-[38px] rounded-lg bg-[#D97706] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Confirm Reschedule
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRescheduleTargetId(null)}
+                            className="px-3 min-h-[38px] rounded-lg border border-[#D8D3C6] bg-white text-xs font-medium cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => onUpdateFarmVisit(v.visitId, "approved")}
+                          className="min-h-[40px] rounded-xl bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Approve Visit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRescheduleTargetId(v.visitId);
+                            setRescheduleDate(v.preferredDate);
+                            setRescheduleNote(v.rescheduleNote || "");
+                          }}
+                          className="min-h-[40px] rounded-xl bg-[#FEF3C7] border border-[#D97706]/40 hover:bg-[#FDE68A] text-[#92400E] text-xs font-semibold cursor-pointer"
+                        >
+                          Reschedule
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === "chats" && (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          {/* Buyer Chat Threads */}
+          <div className="bg-white border border-[#1B5E20]/20 rounded-2xl p-5 space-y-4 shadow-xs">
+            <h2 className="font-display text-xl font-semibold text-[#17261A] flex items-center gap-2">
+              <MessageSquare className="w-5 h-5 text-[#1B5E20]" />
+              Buyer Inquiries ({myChatListings.length})
+            </h2>
+            {myChatListings.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#506154]">
+                No buyer chats on your listings yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#EFECE3]">
+                {myChatListings.map((l) => {
+                  const thread = messages.filter((m) => m.listingId === l.listingId);
+                  const last = thread[thread.length - 1];
+                  return (
+                    <div key={l.listingId} className="py-3.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[#17261A] truncate">
+                          {l.cropName}
+                        </p>
+                        {last && (
+                          <p className="text-xs text-[#506154] truncate">
+                            <strong>{last.senderName}:</strong> {last.text}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenChat(l)}
+                        className="px-3.5 min-h-[38px] rounded-xl bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold shrink-0 cursor-pointer"
+                      >
+                        Reply ({thread.length})
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Incoming Orders */}
+          <div className="bg-white border border-[#1B5E20]/20 rounded-2xl p-5 space-y-4 shadow-xs">
+            <h2 className="font-display text-xl font-semibold text-[#17261A] flex items-center gap-2">
+              <ShoppingBag className="w-5 h-5 text-[#D97706]" />
+              Received Orders ({myOrders.length})
+            </h2>
+            {myOrders.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#506154]">
+                No confirmed buyer orders yet.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {myOrders.map((o) => (
+                  <div
+                    key={o.orderId}
+                    className="p-3.5 rounded-xl bg-[#EBF5EC]/70 border border-[#1B5E20]/20 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-[#17261A] truncate">
+                        {o.quantityKg} kg {o.cropName}
+                      </p>
+                      <p className="text-xs text-[#506154]">
+                        Buyer: {o.buyerName} ·{" "}
+                        {o.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-sm font-bold text-[#1B5E20] tabular-nums">
+                        {formatInr(o.totalPrice)}
+                      </p>
+                      <p className="text-[10px] font-semibold text-[#1B5E20]">Paid</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {activeTab === "sell" && (
+      <>
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Left: Capture & Upload (Clean AI Check -> Post-Analysis Watermark) */}
         <div className="lg:col-span-6 bg-white border border-[#E5E0D5] rounded-2xl p-5 sm:p-6 space-y-5">
@@ -807,10 +1141,18 @@ export function FarmerMode({
           </h2>
 
           {!isEvaluating && !evaluation && (
-            <div className="py-10 px-5 border border-dashed border-[#D8D3C6] rounded-xl bg-[#FAF7F0]/70 space-y-2.5 text-sm text-[#506154]">
-              <p className="font-medium text-[#17261A]">Phone-friendly Gemini Vision inspection</p>
-              <p><strong className="text-[#1B5E20]">Step 1 (Tolerant Check):</strong> Accepts real phone photos and gallery uploads whenever produce is recognizable—only blocking completely blank, pitch-black, or unidentifiable images.</p>
-              <p><strong className="text-[#1B5E20]">Step 2 (Grade, Price & Stamp):</strong> Assigns freshness (0–100%), Grade A/B/C, edibility, and fair ₹/kg price, then applies your verified HappyFarm watermark stamp.</p>
+            <div className="py-10 px-5 border border-dashed border-[#D97706]/40 rounded-xl bg-[#FEF3C7]/35 space-y-2.5 text-sm text-[#506154]">
+              <p className="font-semibold text-[#17261A]">All-Crop Gemini Vision Inspection</p>
+              <p>
+                <strong className="text-[#1B5E20]">Supports Any Crop:</strong> Cash crops like{" "}
+                <strong>Cotton (Kapas)</strong>, grains, pulses, fruits, vegetables, leafy greens &amp;
+                spices.
+              </p>
+              <p>
+                <strong className="text-[#1B5E20]">Fast &amp; Safe Upload:</strong> Photos are
+                compressed to 800px / 0.75 JPEG (~100KB) before checking fiber/crop cleanliness,
+                moisture/mold absence, Grade A/B/C, and fair ₹/kg mandi price.
+              </p>
             </div>
           )}
 
@@ -960,6 +1302,8 @@ export function FarmerMode({
           ))}
         </div>
       </section>
+      </>
+      )}
 
       {/* Phone Camera QR Link Modal */}
       {phoneModalOpen && (
@@ -993,5 +1337,6 @@ export function FarmerMode({
         </div>
       )}
     </main>
+    </div>
   );
 }

@@ -25,7 +25,9 @@ import { OrdersDrawer } from "./components/OrdersDrawer";
 import { ReserveModal } from "./components/ReserveModal";
 import { SettingsModal } from "./components/SettingsModal";
 import {
+  INITIAL_AGRO_TWINS,
   INITIAL_BUYERS,
+  INITIAL_FARM_VISITS,
   INITIAL_FARMERS,
   INITIAL_LISTINGS,
   INITIAL_MESSAGES,
@@ -50,6 +52,7 @@ import {
 import {
   CEO_EMAIL,
   type AdminNotification,
+  type AgroTwinReport,
   type BuyerLiveStatus,
   type BuyerProfile,
   type CeoPaymentConfig,
@@ -58,6 +61,7 @@ import {
   type FarmerAccountStatus,
   type FarmerLiveStatus,
   type FarmerProfile,
+  type FarmVisitRequest,
   type OrderRecord,
   type PortalMode,
   type ProduceListing,
@@ -73,6 +77,8 @@ const KEYS = {
   orders: "happyfarm_orders_v2",
   messages: "happyfarm_messages_v2",
   notifications: "happyfarm_notifications_v2",
+  agroTwins: "happyfarm_agro_twins_v1",
+  farmVisits: "happyfarm_farm_visits_v1",
   activeFarmer: "happyfarm_active_farmer_v2",
   activeBuyer: "happyfarm_active_buyer_v2",
 };
@@ -134,6 +140,12 @@ function AppContent() {
   const [notifications, setNotifications] = useState<AdminNotification[]>(() =>
     loadJson(KEYS.notifications, INITIAL_NOTIFICATIONS)
   );
+  const [agroTwins, setAgroTwins] = useState<AgroTwinReport[]>(() =>
+    loadJson(KEYS.agroTwins, INITIAL_AGRO_TWINS)
+  );
+  const [farmVisits, setFarmVisits] = useState<FarmVisitRequest[]>(() =>
+    loadJson(KEYS.farmVisits, INITIAL_FARM_VISITS)
+  );
 
   const [currentFarmer, setCurrentFarmer] = useState<FarmerProfile | null>(() =>
     loadJson(KEYS.activeFarmer, null)
@@ -154,6 +166,8 @@ function AppContent() {
   useEffect(() => saveJson(KEYS.orders, orders), [orders]);
   useEffect(() => saveJson(KEYS.messages, messages), [messages]);
   useEffect(() => saveJson(KEYS.notifications, notifications), [notifications]);
+  useEffect(() => saveJson(KEYS.agroTwins, agroTwins), [agroTwins]);
+  useEffect(() => saveJson(KEYS.farmVisits, farmVisits), [farmVisits]);
   useEffect(() => saveJson(KEYS.activeFarmer, currentFarmer), [currentFarmer]);
   useEffect(() => saveJson(KEYS.activeBuyer, currentBuyer), [currentBuyer]);
 
@@ -181,7 +195,7 @@ function AppContent() {
       where("status", "in", ["active", "sold_out"]),
       limit(50)
     );
-    const unsub = onSnapshot(
+    const unsubListings = onSnapshot(
       listingsQuery,
       (snap) => {
         if (snap.empty) return;
@@ -202,7 +216,56 @@ function AppContent() {
       },
       () => {}
     );
-    return unsub;
+
+    const unsubTwins = onSnapshot(
+      query(collection(db, "agro_twins"), limit(50)),
+      (snap) => {
+        if (snap.empty) return;
+        const remote = snap.docs.map((d) => {
+          const data = d.data();
+          const createdAt =
+            typeof data.createdAt?.toDate === "function"
+              ? data.createdAt.toDate().toISOString()
+              : typeof data.createdAt === "string"
+                ? data.createdAt
+                : new Date().toISOString();
+          return { ...(data as AgroTwinReport), twinId: d.id, createdAt };
+        });
+        setAgroTwins((prev) => {
+          const ids = new Set(remote.map((r) => r.twinId));
+          return [...remote, ...prev.filter((p) => !ids.has(p.twinId))];
+        });
+      },
+      () => {}
+    );
+
+    const unsubVisits = onSnapshot(
+      query(collection(db, "farm_visits"), limit(50)),
+      (snap) => {
+        if (snap.empty) return;
+        const remote = snap.docs.map((d) => {
+          const data = d.data();
+          const createdAt =
+            typeof data.createdAt?.toDate === "function"
+              ? data.createdAt.toDate().toISOString()
+              : typeof data.createdAt === "string"
+                ? data.createdAt
+                : new Date().toISOString();
+          return { ...(data as FarmVisitRequest), visitId: d.id, createdAt };
+        });
+        setFarmVisits((prev) => {
+          const ids = new Set(remote.map((r) => r.visitId));
+          return [...remote, ...prev.filter((p) => !ids.has(p.visitId))];
+        });
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubListings();
+      unsubTwins();
+      unsubVisits();
+    };
   }, [authReady, mobileSessionId]);
 
   useEffect(() => {
@@ -649,6 +712,115 @@ function AppContent() {
     pushAlert(ntf);
   };
 
+  const handleSaveAgroTwin = async (report: AgroTwinReport) => {
+    setAgroTwins((prev) => [report, ...prev.filter((r) => r.twinId !== report.twinId)]);
+    const { db } = getFirebaseState();
+    if (db && authUser?.emailVerified) {
+      try {
+        await setDoc(doc(db, "agro_twins", report.twinId), {
+          ...report,
+          ownerUid: authUser.uid,
+          imageUrl: report.imageUrl && report.imageUrl.length <= 2048 ? report.imageUrl : "",
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        try { handleFirestoreError(err, OperationType.CREATE, `agro_twins/${report.twinId}`); } catch {}
+      }
+    }
+    const ntf = await dispatchAdminEmailAlert({
+      eventType: "agro_twin_analyzed",
+      subject: `AgroTwin 3D Report: ${report.farmerName} (${report.overallHealthScore}/100)`,
+      summary: `${report.farmerName} generated a 3D AgroTwin analysis — Best Zone: ${report.bestZoneHeadline}.`,
+      details: {
+        Farmer: report.farmerName,
+        Location: report.location,
+        "Health Score": `${report.overallHealthScore}/100`,
+        "Best Zone": report.bestZoneHeadline,
+        "Top Crop": report.cropPredictions[0]?.cropName || "N/A",
+        Source: report.analysisSource || "gemini",
+      },
+      actorUid: authUid,
+    });
+    pushAlert(ntf);
+  };
+
+  const handleBookFarmVisit = async (visit: FarmVisitRequest) => {
+    setFarmVisits((prev) => [visit, ...prev]);
+    const { db } = getFirebaseState();
+    if (db && authUser?.emailVerified) {
+      try {
+        await setDoc(doc(db, "farm_visits", visit.visitId), {
+          ...visit,
+          buyerUid: authUser.uid,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        try { handleFirestoreError(err, OperationType.CREATE, `farm_visits/${visit.visitId}`); } catch {}
+      }
+    }
+    const ntf = await dispatchAdminEmailAlert({
+      eventType: "farm_visit_booked",
+      subject: `Farm Visit Booked: ${visit.buyerName} → ${visit.farmerName}`,
+      summary: `${visit.buyerName} booked a ${visit.purpose} with ${visit.farmerName} on ${visit.preferredDate} (${visit.timeSlot}, ${visit.visitorsCount} visitors).`,
+      details: {
+        Buyer: `${visit.buyerName} (${visit.buyerEmail})`,
+        Farmer: `${visit.farmerName} (${visit.location})`,
+        Date: visit.preferredDate,
+        Slot: visit.timeSlot,
+        Visitors: visit.visitorsCount,
+        Purpose: visit.purpose,
+        Notes: visit.notes || "None",
+      },
+      actorUid: authUid,
+    });
+    pushAlert(ntf);
+  };
+
+  const handleUpdateFarmVisit = async (
+    visitId: string,
+    status: "approved" | "rescheduled",
+    rescheduleDate?: string,
+    rescheduleNote?: string
+  ) => {
+    const target = farmVisits.find((v) => v.visitId === visitId);
+    setFarmVisits((prev) =>
+      prev.map((v) =>
+        v.visitId === visitId
+          ? {
+              ...v,
+              status,
+              rescheduleDate: rescheduleDate || v.rescheduleDate,
+              rescheduleNote: rescheduleNote !== undefined ? rescheduleNote : v.rescheduleNote,
+            }
+          : v
+      )
+    );
+    const { db } = getFirebaseState();
+    if (db && authUser?.emailVerified) {
+      updateDoc(doc(db, "farm_visits", visitId), {
+        status,
+        ...(rescheduleDate ? { rescheduleDate } : {}),
+        ...(rescheduleNote !== undefined ? { rescheduleNote } : {}),
+      }).catch(() => {});
+    }
+    if (target) {
+      const ntf = await dispatchAdminEmailAlert({
+        eventType: "farm_visit_updated",
+        subject: `Farm Visit ${status === "approved" ? "Approved" : "Rescheduled"}: ${target.buyerName}`,
+        summary: `${target.farmerName} ${status} ${target.buyerName}'s visit (${rescheduleDate || target.preferredDate}).`,
+        details: {
+          Farmer: target.farmerName,
+          Buyer: target.buyerName,
+          Status: status,
+          Date: rescheduleDate || target.preferredDate,
+          Note: rescheduleNote || "Confirmed",
+        },
+        actorUid: authUid,
+      });
+      pushAlert(ntf);
+    }
+  };
+
   const handleCeoFarmerStatus = (farmerId: string, accountStatus: FarmerAccountStatus) => {
     setFarmers((prev) =>
       prev.map((f) =>
@@ -735,6 +907,10 @@ function AppContent() {
             currentFarmer={currentFarmer}
             authUid={authUid}
             listings={listings}
+            orders={orders}
+            messages={messages}
+            agroTwins={agroTwins}
+            farmVisits={farmVisits}
             onRegisterFarmer={handleRegisterFarmer}
             onUpdateFarmerStatus={updateFarmerLiveStatus}
             onLogoutFarmer={() => {
@@ -749,6 +925,9 @@ function AppContent() {
               if (db && authUser?.emailVerified) deleteDoc(doc(db, "listings", id)).catch(() => {});
             }}
             onPhotoRejected={handlePhotoRejected}
+            onSaveAgroTwin={handleSaveAgroTwin}
+            onUpdateFarmVisit={handleUpdateFarmVisit}
+            onOpenChat={(listing) => setChatListing(listing)}
             onSwitchToBuyer={() => setPortal("buyer")}
           />
         )}
@@ -757,8 +936,12 @@ function AppContent() {
           <CustomerMode
             currentBuyer={currentBuyer}
             authUid={authUid}
+            farmers={farmers}
             listings={listings}
-            ordersCount={orders.length}
+            orders={orders}
+            messages={messages}
+            agroTwins={agroTwins}
+            farmVisits={farmVisits}
             messageCounts={messageCounts}
             onRegisterBuyer={handleRegisterBuyer}
             onLogoutBuyer={() => {
@@ -771,6 +954,7 @@ function AppContent() {
             }}
             onOpenReserve={setReserveListing}
             onOpenOrders={() => setOrdersOpen(true)}
+            onBookFarmVisit={handleBookFarmVisit}
             onSwitchToFarmer={() => setPortal("farmer")}
           />
         )}
@@ -785,6 +969,7 @@ function AppContent() {
             listings={listings}
             orders={orders}
             messages={messages}
+            farmVisits={farmVisits}
             notifications={notifications}
             ceoPaymentConfig={ceoPaymentConfig}
             onSaveCeoPaymentConfig={handleSaveCeoPaymentConfig}
