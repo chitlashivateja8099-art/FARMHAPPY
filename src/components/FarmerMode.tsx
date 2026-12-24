@@ -1,0 +1,997 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import QRCode from "qrcode";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Camera,
+  CameraOff,
+  CheckCircle2,
+  ExternalLink,
+  Image as ImageIcon,
+  Lightbulb,
+  Loader2,
+  LogOut,
+  Mail,
+  MapPin,
+  Phone,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  SwitchCamera,
+  Trash2,
+  Upload,
+  UserCheck,
+  X,
+} from "lucide-react";
+import { DEMO_FARMER_SEED } from "../data/initialListings";
+import { uploadProduceImageToStorage } from "../services/firebaseClient";
+import type {
+  FarmerLiveStatus,
+  FarmerProfile,
+  ProduceEvaluationResult,
+  ProduceListing,
+} from "../types";
+import {
+  isValidAadhaar,
+  isValidEmail,
+  isValidIndianPhone,
+  makeSafeId,
+  maskAadhaar,
+  normalizeDigits,
+  prepareCleanImageForAI,
+  sha256Hex,
+  stampPhotoWithWatermark,
+} from "../utils/security";
+import { ProduceImage } from "./ProduceImage";
+
+interface FarmerModeProps {
+  currentFarmer: FarmerProfile | null;
+  authUid: string;
+  listings: ProduceListing[];
+  onRegisterFarmer: (farmer: FarmerProfile, isDemoLogin?: boolean) => Promise<void>;
+  onUpdateFarmerStatus: (farmerId: string, liveStatus: FarmerLiveStatus) => void;
+  onLogoutFarmer: () => void;
+  onPhoneLinkRequested: (farmer: FarmerProfile, captureUrl: string) => Promise<void>;
+  onPublishListing: (listing: ProduceListing) => Promise<void>;
+  onDeleteListing: (listingId: string) => void;
+  onPhotoRejected: (farmer: FarmerProfile, reason: string) => Promise<void>;
+  onSwitchToBuyer: () => void;
+}
+
+const BLANK_IMAGE_WARNING_TEXT =
+  "Image is completely blank, pitch black, or unidentifiable. Please take a photo showing your produce and try again.";
+
+const SOFT_LIGHTING_TIP =
+  "Tip: Lighting/focus is slightly soft—use a phone rear camera in brighter light for an even higher confidence score.";
+
+export function FarmerMode({
+  currentFarmer,
+  authUid,
+  listings,
+  onRegisterFarmer,
+  onUpdateFarmerStatus,
+  onLogoutFarmer,
+  onPhoneLinkRequested,
+  onPublishListing,
+  onDeleteListing,
+  onPhotoRejected,
+  onSwitchToBuyer,
+}: FarmerModeProps) {
+  // Registration state
+  const [regName, setRegName] = useState("");
+  const [regEmail, setRegEmail] = useState("");
+  const [regPhone, setRegPhone] = useState("");
+  const [regAadhaar, setRegAadhaar] = useState("");
+  const [regLocation, setRegLocation] = useState("");
+  const [regError, setRegError] = useState<string | null>(null);
+  const [regLoading, setRegLoading] = useState(false);
+
+  // Camera & upload state
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rearCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState<"environment" | "user">("environment");
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cleanImageUrl, setCleanImageUrl] = useState<string | null>(null);
+  const [stampedUrl, setStampedUrl] = useState<string | null>(null);
+
+  // Phone capture link modal state
+  const [phoneModalOpen, setPhoneModalOpen] = useState(false);
+  const [phoneSessionId, setPhoneSessionId] = useState<string | null>(null);
+  const [phoneCaptureUrl, setPhoneCaptureUrl] = useState<string>("");
+  const [qrDataUrl, setQrDataUrl] = useState<string>("");
+  const [phoneSyncStatus, setPhoneSyncStatus] = useState<"idle" | "waiting" | "synced">("idle");
+
+  const [cropHint, setCropHint] = useState("");
+  const [quantityKg, setQuantityKg] = useState("25");
+  const [farmLocation, setFarmLocation] = useState(currentFarmer?.location || "");
+
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [evalError, setEvalError] = useState<string | null>(null);
+  const [evaluation, setEvaluation] = useState<ProduceEvaluationResult | null>(null);
+
+  const [finalCropName, setFinalCropName] = useState("");
+  const [finalPriceInr, setFinalPriceInr] = useState<number>(40);
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [publishedBanner, setPublishedBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (currentFarmer?.location && !farmLocation) {
+      setFarmLocation(currentFarmer.location);
+    }
+  }, [currentFarmer?.location, farmLocation]);
+
+  // Poll phone capture session while waiting
+  useEffect(() => {
+    if (!phoneSessionId || phoneSyncStatus !== "waiting") return;
+    const timer = window.setInterval(async () => {
+      try {
+        const resp = await fetch(`/api/capture-sessions/${encodeURIComponent(phoneSessionId)}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (data?.status === "captured" && data?.imageDataUrl) {
+          const clean = await prepareCleanImageForAI(data.imageDataUrl);
+          setCleanImageUrl(clean);
+          setStampedUrl(null);
+          setPhoneSyncStatus("synced");
+          setPhoneModalOpen(false);
+          setEvaluation(null);
+          setEvalError(null);
+          window.clearInterval(timer);
+        }
+      } catch {
+        // Keep polling quietly
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [phoneSessionId, phoneSyncStatus]);
+
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCameraActive(false);
+  }, []);
+
+  const startCamera = useCallback(
+    async (facing: "environment" | "user") => {
+      stopCamera();
+      setCameraError(null);
+      setEvalError(null);
+      setEvaluation(null);
+      setPublishedBanner(null);
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraError("Live camera unavailable. Use Upload Photo or Capture via Phone.");
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 960 } },
+          audio: false,
+        });
+        streamRef.current = stream;
+        setCameraFacing(facing);
+        setCameraActive(true);
+        setCleanImageUrl(null);
+        setStampedUrl(null);
+        if (currentFarmer) onUpdateFarmerStatus(currentFarmer.farmerId, "Capturing Photo");
+        requestAnimationFrame(() => {
+          if (videoRef.current) {
+            videoRef.current.srcObject = stream;
+            videoRef.current.play().catch(() => {});
+          }
+        });
+      } catch {
+        setCameraError("Camera access blocked. Try Upload Photo or Capture via Phone.");
+        setCameraActive(false);
+      }
+    },
+    [stopCamera, currentFarmer, onUpdateFarmerStatus]
+  );
+
+  useEffect(() => () => stopCamera(), [stopCamera]);
+
+  const handleOpenPhoneCapture = async () => {
+    if (!currentFarmer) return;
+    stopCamera();
+    onUpdateFarmerStatus(currentFarmer.farmerId, "Capturing Photo");
+    const sessionId = makeSafeId("cap");
+    const captureUrl = `${window.location.origin}/?mode=mobile-capture&sessionId=${encodeURIComponent(sessionId)}`;
+
+    try {
+      await fetch("/api/capture-sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId,
+          farmerName: currentFarmer.fullName,
+          farmerEmail: currentFarmer.email,
+        }),
+      });
+    } catch {
+      // Continue generating QR code
+    }
+
+    try {
+      const qr = await QRCode.toDataURL(captureUrl, {
+        width: 240,
+        margin: 2,
+        color: { dark: "#17261A", light: "#FFFFFF" },
+      });
+      setQrDataUrl(qr);
+    } catch {
+      setQrDataUrl("");
+    }
+
+    setPhoneSessionId(sessionId);
+    setPhoneCaptureUrl(captureUrl);
+    setPhoneSyncStatus("waiting");
+    setPhoneModalOpen(true);
+    await onPhoneLinkRequested(currentFarmer, captureUrl);
+  };
+
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegError(null);
+
+    const name = regName.trim();
+    const email = regEmail.trim().toLowerCase();
+    const phone = normalizeDigits(regPhone);
+    const aadhaar = normalizeDigits(regAadhaar);
+    const location = regLocation.trim() || "Direct Farm Gate";
+
+    if (name.length < 2) return setRegError("Please enter your full name.");
+    if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
+    if (!isValidIndianPhone(phone)) return setRegError("Please enter a valid 10-digit mobile number.");
+    if (!isValidAadhaar(aadhaar)) return setRegError("Please enter a valid 12-digit Aadhaar number.");
+
+    setRegLoading(true);
+    try {
+      const aadhaarMasked = maskAadhaar(aadhaar);
+      const aadhaarHash = await sha256Hex(aadhaar);
+      const farmer: FarmerProfile = {
+        farmerId: makeSafeId("farmer"),
+        ownerUid: authUid,
+        fullName: name,
+        email,
+        phoneNumber: phone,
+        aadhaarMasked,
+        aadhaarHash,
+        location,
+        verified: true,
+        accountStatus: "verified",
+        liveStatus: "Online Now",
+        blurryRejections: 0,
+        lastSeen: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+      };
+      setRegAadhaar("");
+      await onRegisterFarmer(farmer, false);
+      setFarmLocation(location);
+    } finally {
+      setRegLoading(false);
+    }
+  };
+
+  const handleDemoFarmer = async () => {
+    setRegLoading(true);
+    try {
+      await onRegisterFarmer(
+        {
+          ...DEMO_FARMER_SEED,
+          ownerUid: authUid,
+          liveStatus: "Online Now",
+          lastSeen: new Date().toISOString(),
+        },
+        true
+      );
+      setFarmLocation(DEMO_FARMER_SEED.location);
+    } finally {
+      setRegLoading(false);
+    }
+  };
+
+  const setCleanPhoto = async (rawDataUrl: string) => {
+    const clean = await prepareCleanImageForAI(rawDataUrl);
+    setCleanImageUrl(clean);
+    setStampedUrl(null);
+    setEvaluation(null);
+    setEvalError(null);
+  };
+
+  const handleCaptureFrame = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    if (cameraFacing === "user") {
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0);
+    stopCamera();
+    await setCleanPhoto(canvas.toDataURL("image/jpeg", 0.92));
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    stopCamera();
+    setPublishedBanner(null);
+    setEvalError(null);
+    setEvaluation(null);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      if (typeof reader.result === "string") {
+        await setCleanPhoto(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  };
+
+  const handleEvaluateProduce = async () => {
+    if (!cleanImageUrl || !currentFarmer) return;
+    setIsEvaluating(true);
+    setEvalError(null);
+    setEvaluation(null);
+    setPublishedBanner(null);
+
+    try {
+      // Analyze the clean original image FIRST (no watermark overlay interferes with AI clarity check)
+      const resp = await fetch("/api/evaluate-produce", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageBase64: cleanImageUrl,
+          mimeType: "image/jpeg",
+          cropHint: cropHint.trim(),
+          quantityKg: Number(quantityKg) || undefined,
+          location: farmLocation.trim() || currentFarmer.location,
+        }),
+      });
+      const payload = await resp.json();
+      if (!resp.ok) throw new Error(payload?.error || "Failed to evaluate produce photo.");
+
+      const result = payload as ProduceEvaluationResult;
+
+      // Apply the HappyFarm Verified watermark stamp AFTER AI finishes analyzing
+      if (result.is_clear) {
+        const stamped = await stampPhotoWithWatermark(
+          cleanImageUrl,
+          currentFarmer.fullName,
+          currentFarmer.email
+        );
+        setStampedUrl(stamped);
+      }
+
+      setEvaluation(result);
+
+      if (!result.is_clear) {
+        await onPhotoRejected(
+          currentFarmer,
+          result.rejection_reason === "dark"
+            ? "Image completely pitch black / blank"
+            : result.rejection_reason === "obstructed"
+              ? "Lens or subject completely obstructed"
+              : result.rejection_reason === "not_produce"
+                ? "No recognizable produce in frame"
+                : "Image blank or unidentifiable"
+        );
+      } else if (!result.is_sellable) {
+        await onPhotoRejected(
+          currentFarmer,
+          `Spoilage/edibility safety block: ${result.crop_name || "Produce"} (${result.health_score}% Fresh)`
+        );
+      } else {
+        setFinalCropName(cropHint.trim() || result.crop_name || "Fresh Harvest");
+        setFinalPriceInr(result.estimated_price_suggested_inr || result.estimated_price_min_inr || 40);
+      }
+    } catch (err: any) {
+      setEvalError(err?.message || "Could not reach the quality inspector. Please retry.");
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  const handlePublish = async () => {
+    if (!evaluation || !evaluation.is_clear || !evaluation.is_sellable || !cleanImageUrl || !currentFarmer) {
+      return;
+    }
+    setIsPublishing(true);
+    try {
+      const finalPhoto =
+        stampedUrl ||
+        (await stampPhotoWithWatermark(cleanImageUrl, currentFarmer.fullName, currentFarmer.email));
+      const upload = await uploadProduceImageToStorage(currentFarmer.farmerId, finalPhoto);
+      const qty = Math.max(1, Number(quantityKg) || 10);
+      const price = Math.max(1, Math.round(Number(finalPriceInr) || evaluation.estimated_price_suggested_inr));
+
+      const newListing: ProduceListing = {
+        listingId: makeSafeId("lst"),
+        farmerId: currentFarmer.farmerId,
+        ownerUid: authUid,
+        farmerName: currentFarmer.fullName,
+        farmerEmail: currentFarmer.email,
+        farmerPhone: currentFarmer.phoneNumber,
+        location: farmLocation.trim() || currentFarmer.location,
+        cropName: finalCropName.trim() || evaluation.crop_name,
+        category: evaluation.category,
+        quantityKg: qty,
+        imageUrl: upload.url,
+        healthScore: evaluation.health_score,
+        grade: evaluation.quality_grade as Exclude<typeof evaluation.quality_grade, "Rejected">,
+        edibilityStatus: evaluation.edibility_status as Exclude<typeof evaluation.edibility_status, "Not Safe to Sell">,
+        visualSummary: evaluation.inspection_points,
+        estimatedPricePerKg: evaluation.estimated_price_suggested_inr,
+        estimatedPriceMin: evaluation.estimated_price_min_inr,
+        estimatedPriceMax: evaluation.estimated_price_max_inr,
+        farmerPricePerKg: price,
+        shelfLifeNote: evaluation.shelf_life_note || "Harvested today",
+        aadhaarVerified: true,
+        status: "active",
+        createdAt: new Date().toISOString(),
+        isUserUploaded: true,
+      };
+
+      await onPublishListing(newListing);
+      onUpdateFarmerStatus(currentFarmer.farmerId, "Active Seller");
+      setPublishedBanner(`${newListing.cropName} is now live in the marketplace with your verified watermark stamp.`);
+      setCleanImageUrl(null);
+      setStampedUrl(null);
+      setEvaluation(null);
+      setCropHint("");
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  if (!currentFarmer) {
+    return (
+      <main className="max-w-xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
+        <div className="bg-white border border-[#E5E0D5] rounded-2xl p-6 sm:p-8 space-y-6">
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-[#1B5E20] tracking-wide">
+              Farmer Portal · Aadhaar Verified
+            </p>
+            <h1 className="font-display text-3xl font-semibold text-[#17261A]">
+              Sign in or verify your farm
+            </h1>
+            <p className="text-sm text-[#506154] leading-relaxed">
+              Your email is stamped on every uploaded harvest photo. Your 12-digit Aadhaar is masked
+              immediately as <span className="font-medium text-[#17261A] tabular-nums">XXXX-XXXX-1234</span> and hashed.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={regLoading}
+            onClick={handleDemoFarmer}
+            className="w-full min-h-[46px] px-4 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 hover:bg-[#DCF0DE] text-[#1B5E20] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <UserCheck className="w-4 h-4" />
+            Demo Farmer Login (Ramesh Patil · Verified)
+          </button>
+
+          <div className="relative flex items-center py-1">
+            <div className="flex-1 border-t border-[#E5E0D5]" />
+            <span className="px-3 text-xs text-[#506154]">or register a new farmer</span>
+            <div className="flex-1 border-t border-[#E5E0D5]" />
+          </div>
+
+          <form onSubmit={handleRegisterSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[#506154] mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  placeholder="e.g., Mahendra Reddy"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  value={regEmail}
+                  onChange={(e) => setRegEmail(e.target.value)}
+                  placeholder="farmer@gmail.com"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#506154] mb-1">10-Digit Mobile</label>
+                <input
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  required
+                  value={regPhone}
+                  onChange={(e) => setRegPhone(normalizeDigits(e.target.value).slice(0, 10))}
+                  placeholder="9876543210"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#506154] mb-1">12-Digit Aadhaar</label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={12}
+                  autoComplete="off"
+                  required
+                  value={regAadhaar}
+                  onChange={(e) => setRegAadhaar(normalizeDigits(e.target.value).slice(0, 12))}
+                  placeholder="Masked immediately"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#506154] mb-1">Village / Farm Location</label>
+              <input
+                type="text"
+                required
+                value={regLocation}
+                onChange={(e) => setRegLocation(e.target.value)}
+                placeholder="e.g., Guntur, Andhra Pradesh"
+                className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+              />
+            </div>
+
+            {regError && (
+              <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium">
+                {regError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={regLoading}
+              className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+              Register & Verify Farm
+            </button>
+          </form>
+        </div>
+      </main>
+    );
+  }
+
+  const myListings = listings.filter((l) => l.farmerId === currentFarmer.farmerId);
+  const priceMinSlider = evaluation ? Math.max(1, Math.floor(evaluation.estimated_price_min_inr * 0.7)) : 10;
+  const priceMaxSlider = evaluation ? Math.max(priceMinSlider + 20, Math.ceil(evaluation.estimated_price_max_inr * 1.3)) : 200;
+
+  return (
+    <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
+      {/* Farmer Identity Strip */}
+      <section className="bg-white border border-[#E5E0D5] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#1B5E20]">
+            <ShieldCheck className="w-4 h-4" />
+            <span>Verified Farmer</span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">Aadhaar {currentFarmer.aadhaarMasked}</span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1 text-emerald-700">
+              <span className="w-2 h-2 rounded-full bg-emerald-600" />
+              {currentFarmer.liveStatus}
+            </span>
+          </div>
+          <h1 className="font-display text-2xl font-semibold text-[#17261A]">{currentFarmer.fullName}</h1>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#506154]">
+            <span className="inline-flex items-center gap-1"><Mail className="w-3.5 h-3.5" />{currentFarmer.email}</span>
+            <span className="inline-flex items-center gap-1 tabular-nums"><Phone className="w-3.5 h-3.5" />{currentFarmer.phoneNumber}</span>
+            <span className="inline-flex items-center gap-1"><MapPin className="w-3.5 h-3.5" />{currentFarmer.location}</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onLogoutFarmer}
+          className="self-start sm:self-auto px-4 min-h-[40px] rounded-xl border border-[#E5E0D5] text-xs font-medium text-[#506154] hover:text-[#17261A] inline-flex items-center gap-2 cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          Switch Farmer
+        </button>
+      </section>
+
+      {publishedBanner && (
+        <div className="bg-[#EBF5EC] border border-[#1B5E20]/25 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-sm font-medium text-[#17261A]">
+            <CheckCircle2 className="w-5 h-5 text-[#1B5E20] shrink-0" />
+            <span>{publishedBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onSwitchToBuyer}
+            className="px-4 min-h-[40px] bg-[#1B5E20] text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            View in Buyer Portal <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        {/* Left: Capture & Upload (Clean AI Check -> Post-Analysis Watermark) */}
+        <div className="lg:col-span-6 bg-white border border-[#E5E0D5] rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-xl font-semibold text-[#17261A]">
+              1. Capture or Upload Produce Photo
+            </h2>
+            <button
+              type="button"
+              onClick={handleOpenPhoneCapture}
+              className="px-3.5 min-h-[38px] rounded-lg bg-[#EBF5EC] border border-[#1B5E20]/25 text-[#1B5E20] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#DCF0DE] cursor-pointer"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              Capture via Phone
+            </button>
+          </div>
+
+          <div className="relative aspect-[4/3] w-full rounded-xl overflow-hidden bg-[#F2EFE6] border border-[#E5E0D5] flex items-center justify-center">
+            {cameraActive ? (
+              <>
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`w-full h-full object-cover ${cameraFacing === "user" ? "scale-x-[-1]" : ""}`}
+                />
+                <div className="absolute inset-x-0 bottom-0 p-4 bg-gradient-to-t from-black/65 to-transparent flex items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => startCamera(cameraFacing === "environment" ? "user" : "environment")}
+                    className="min-h-[46px] min-w-[46px] rounded-full bg-white text-[#17261A] flex items-center justify-center cursor-pointer"
+                    aria-label="Switch camera"
+                  >
+                    <SwitchCamera className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCaptureFrame}
+                    className="px-6 min-h-[46px] rounded-full bg-[#1B5E20] text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" /> Capture
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="px-4 min-h-[46px] rounded-full bg-white text-[#17261A] text-xs font-medium cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </>
+            ) : stampedUrl || cleanImageUrl ? (
+              <>
+                <img
+                  src={stampedUrl || cleanImageUrl || ""}
+                  alt={stampedUrl ? "Watermarked verified harvest preview" : "Clean original harvest preview"}
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute top-3 right-3 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="px-3 min-h-[36px] rounded-lg bg-white/95 text-[#17261A] text-xs font-medium shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-[#1B5E20]" /> Gallery
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startCamera(cameraFacing)}
+                    className="px-3 min-h-[36px] rounded-lg bg-white/95 text-[#17261A] text-xs font-medium shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Retake
+                  </button>
+                </div>
+                {!stampedUrl && (
+                  <div className="absolute inset-x-0 bottom-0 px-3 py-2 bg-black/55 text-[11px] text-white/95 text-center">
+                    Clean photo ready — HappyFarm watermark stamp is added automatically after AI check
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="text-center px-5 py-8 max-w-md">
+                <Camera className="w-10 h-10 text-[#1B5E20]/70 mx-auto mb-3" strokeWidth={1.5} />
+                <p className="text-sm font-medium text-[#17261A]">
+                  Use your rear phone camera or pick any photo from your gallery
+                </p>
+                <p className="text-xs text-[#506154] mt-1">
+                  AI inspects the clean original photo first, then applies your verified email watermark stamp.
+                </p>
+                <div className="mt-5 flex flex-wrap gap-2 justify-center">
+                  <button
+                    type="button"
+                    onClick={() => startCamera("environment")}
+                    className="px-3.5 min-h-[42px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" /> Live Camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rearCameraInputRef.current?.click()}
+                    className="px-3.5 min-h-[42px] bg-[#EBF5EC] border border-[#1B5E20]/25 hover:bg-[#DCF0DE] text-[#1B5E20] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" /> Phone Camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="px-3.5 min-h-[42px] bg-white border border-[#D8D3C6] hover:border-[#1B5E20] text-[#17261A] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ImageIcon className="w-4 h-4 text-[#1B5E20]" /> Gallery / Files
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Direct mobile rear camera input */}
+          <input
+            ref={rearCameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+          {/* Unrestricted gallery / files upload input */}
+          <input
+            ref={galleryInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+
+          {cameraError && (
+            <div className="p-3 rounded-xl bg-[#FEF7E6] border border-[#B45309]/25 text-xs text-[#92400E] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{cameraError}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#EFECE3]">
+            <div>
+              <label className="block text-xs font-medium text-[#506154] mb-1">Crop Name</label>
+              <input type="text" value={cropHint} onChange={(e) => setCropHint(e.target.value)} placeholder="Auto-detect" className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#506154] mb-1">Quantity (kg)</label>
+              <input type="number" min={1} value={quantityKg} onChange={(e) => setQuantityKg(e.target.value)} className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm tabular-nums" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#506154] mb-1">Location</label>
+              <input type="text" value={farmLocation} onChange={(e) => setFarmLocation(e.target.value)} className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm" />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!cleanImageUrl || isEvaluating}
+            onClick={handleEvaluateProduce}
+            className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            {isEvaluating ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+            {isEvaluating ? "Analyzing produce & applying stamp…" : "Run AI Quality Check"}
+          </button>
+
+          {evalError && (
+            <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/30 text-sm text-[#991B1B]">{evalError}</div>
+          )}
+        </div>
+
+        {/* Right: AI Evaluation Result */}
+        <div className="lg:col-span-6 bg-white border border-[#E5E0D5] rounded-2xl p-5 sm:p-6 space-y-5">
+          <h2 className="font-display text-xl font-semibold text-[#17261A]">
+            2. AI Grading & Pricing
+          </h2>
+
+          {!isEvaluating && !evaluation && (
+            <div className="py-10 px-5 border border-dashed border-[#D8D3C6] rounded-xl bg-[#FAF7F0]/70 space-y-2.5 text-sm text-[#506154]">
+              <p className="font-medium text-[#17261A]">Phone-friendly Gemini Vision inspection</p>
+              <p><strong className="text-[#1B5E20]">Step 1 (Tolerant Check):</strong> Accepts real phone photos and gallery uploads whenever produce is recognizable—only blocking completely blank, pitch-black, or unidentifiable images.</p>
+              <p><strong className="text-[#1B5E20]">Step 2 (Grade, Price & Stamp):</strong> Assigns freshness (0–100%), Grade A/B/C, edibility, and fair ₹/kg price, then applies your verified HappyFarm watermark stamp.</p>
+            </div>
+          )}
+
+          {isEvaluating && (
+            <div className="py-12 text-center space-y-3">
+              <Loader2 className="w-8 h-8 text-[#1B5E20] animate-spin mx-auto" />
+              <p className="text-sm font-medium text-[#17261A]">Checking crop freshness and fair INR value…</p>
+            </div>
+          )}
+
+          {evaluation && !evaluation.is_clear && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/40 p-5 space-y-4" role="alert">
+              <div className="flex items-start gap-3">
+                <CameraOff className="w-6 h-6 text-[#B91C1C] shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-semibold text-[#B91C1C]">Unidentifiable Image · Please Retake</p>
+                  <p className="text-sm font-medium text-[#7F1D1D] mt-1 leading-relaxed">{BLANK_IMAGE_WARNING_TEXT}</p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => { setCleanImageUrl(null); setStampedUrl(null); setEvaluation(null); rearCameraInputRef.current?.click(); }}
+                  className="w-full min-h-[44px] bg-[#B91C1C] text-white text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" /> Retake with Phone Camera
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setCleanImageUrl(null); setStampedUrl(null); setEvaluation(null); galleryInputRef.current?.click(); }}
+                  className="w-full min-h-[44px] bg-white border border-[#B91C1C]/35 text-[#7F1D1D] text-xs font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <ImageIcon className="w-4 h-4" /> Choose from Gallery
+                </button>
+              </div>
+            </div>
+          )}
+
+          {evaluation && evaluation.is_clear && !evaluation.is_sellable && (
+            <div className="rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/40 p-5 space-y-3" role="alert">
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="w-6 h-6 text-[#B91C1C] shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-semibold text-[#B91C1C]">Blocked · {evaluation.edibility_status}</p>
+                  <h3 className="font-display text-lg font-semibold text-[#7F1D1D]">{evaluation.crop_name} ({evaluation.health_score}%)</h3>
+                </div>
+              </div>
+              {evaluation.needs_better_lighting_or_focus && (
+                <div className="p-3 rounded-lg bg-[#FEF7E6] border border-[#B45309]/30 text-xs text-[#92400E] flex items-start gap-2">
+                  <Lightbulb className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{SOFT_LIGHTING_TIP}</span>
+                </div>
+              )}
+              <ul className="text-sm text-[#7F1D1D] space-y-1">{evaluation.inspection_points.map((pt, i) => <li key={i}>• {pt}</li>)}</ul>
+            </div>
+          )}
+
+          {evaluation && evaluation.is_clear && evaluation.is_sellable && (
+            <div className="space-y-5">
+              {evaluation.needs_better_lighting_or_focus && (
+                <div className="p-3.5 rounded-xl bg-[#FEF7E6] border border-[#B45309]/35 text-xs sm:text-sm text-[#92400E] font-medium flex items-start gap-2.5">
+                  <Lightbulb className="w-4 h-4 shrink-0 mt-0.5 text-[#B45309]" />
+                  <span>{SOFT_LIGHTING_TIP}</span>
+                </div>
+              )}
+
+              <div className="flex items-start justify-between gap-4 pb-4 border-b border-[#EFECE3]">
+                <div>
+                  <p className="text-xs font-medium text-[#1B5E20]">Verified & Watermarked · {evaluation.category}</p>
+                  <h3 className="font-display text-2xl font-semibold text-[#17261A]">{evaluation.crop_name}</h3>
+                  <p className="text-xs text-[#506154]">{evaluation.shelf_life_note}</p>
+                </div>
+                <div className="text-right">
+                  <p className="text-3xl font-semibold text-[#1B5E20] tabular-nums">{evaluation.health_score}%</p>
+                  <p className="text-xs text-[#506154]">Freshness</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/20 text-[#1B5E20]">
+                  <p className="text-[11px]">Grade</p>
+                  <p className="text-xs font-semibold mt-0.5">{evaluation.quality_grade}</p>
+                </div>
+                <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/20 text-[#1B5E20]">
+                  <p className="text-[11px]">Edibility</p>
+                  <p className="text-xs font-semibold mt-0.5">{evaluation.edibility_status}</p>
+                </div>
+              </div>
+
+              <ul className="space-y-1.5 text-sm text-[#2D4432]">
+                {evaluation.inspection_points.map((pt, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-[#1B5E20] shrink-0 mt-0.5" />
+                    <span>{pt}</span>
+                  </li>
+                ))}
+              </ul>
+
+              <div className="p-4 rounded-xl bg-[#FAF7F0] border border-[#E5E0D5] space-y-3">
+                <div className="flex justify-between text-xs">
+                  <span className="text-[#506154]">AI fair estimate</span>
+                  <span className="font-semibold tabular-nums">₹{evaluation.estimated_price_min_inr}–₹{evaluation.estimated_price_max_inr}/kg</span>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <input type="text" value={finalCropName} onChange={(e) => setFinalCropName(e.target.value)} className="min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-sm" />
+                  <input type="number" min={1} value={finalPriceInr} onChange={(e) => setFinalPriceInr(Math.max(1, Number(e.target.value) || 0))} className="min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-sm font-semibold tabular-nums" />
+                </div>
+                <input type="range" min={priceMinSlider} max={priceMaxSlider} value={finalPriceInr} onChange={(e) => setFinalPriceInr(Number(e.target.value))} className="w-full accent-[#1B5E20]" />
+              </div>
+
+              <button
+                type="button"
+                disabled={isPublishing}
+                onClick={handlePublish}
+                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isPublishing ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                Publish Verified Harvest
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Active Listings */}
+      <section className="pt-4 border-t border-[#E5E0D5] space-y-4">
+        <h2 className="font-display text-2xl font-semibold text-[#17261A]">Your active listings ({myListings.length})</h2>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {myListings.map((item) => (
+            <div key={item.listingId} className="bg-white border border-[#E5E0D5] rounded-2xl overflow-hidden flex flex-col">
+              <div className="aspect-[4/3] bg-[#EFECE3]">
+                <ProduceImage src={item.imageUrl} alt={item.cropName} className="w-full h-full object-cover" />
+              </div>
+              <div className="p-4 flex-1 flex flex-col justify-between gap-2">
+                <div>
+                  <p className="text-xs text-[#1B5E20] font-medium tabular-nums">{item.healthScore}% Fresh · {item.edibilityStatus}</p>
+                  <h3 className="font-display text-lg font-semibold">{item.cropName}</h3>
+                </div>
+                <div className="flex justify-between items-center pt-2 border-t border-[#EFECE3]">
+                  <span className="font-semibold tabular-nums">₹{item.farmerPricePerKg}/kg</span>
+                  <button type="button" onClick={() => onDeleteListing(item.listingId)} className="text-xs text-[#B91C1C] inline-flex items-center gap-1 cursor-pointer">
+                    <Trash2 className="w-3.5 h-3.5" /> Remove
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Phone Camera QR Link Modal */}
+      {phoneModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]" role="dialog" aria-modal="true">
+          <div className="fixed inset-0" onClick={() => setPhoneModalOpen(false)} />
+          <div className="relative w-full max-w-sm bg-white border border-[#E5E0D5] rounded-2xl p-6 space-y-4 text-center shadow-xl">
+            <button type="button" onClick={() => setPhoneModalOpen(false)} className="absolute top-3 right-3 p-2 text-[#506154] cursor-pointer">
+              <X className="w-5 h-5" />
+            </button>
+            <Smartphone className="w-8 h-8 text-[#1B5E20] mx-auto" />
+            <div>
+              <h3 className="font-display text-xl font-semibold text-[#17261A]">Capture via Phone</h3>
+              <p className="text-xs text-[#506154] mt-1">
+                Scan this QR code or open the emailed link sent to <strong>{currentFarmer.email}</strong>.
+              </p>
+            </div>
+            {qrDataUrl && <img src={qrDataUrl} alt="Phone camera capture QR code" className="w-48 h-48 mx-auto rounded-xl border border-[#E5E0D5]" />}
+            <div className="text-xs text-[#1B5E20] font-medium flex items-center justify-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Waiting for photo sync from phone…
+            </div>
+            <a
+              href={phoneCaptureUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full min-h-[42px] px-3 rounded-xl border border-[#D8D3C6] text-xs font-semibold text-[#17261A] inline-flex items-center justify-center gap-1.5 hover:border-[#1B5E20]"
+            >
+              Open Mobile Link in New Tab <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}

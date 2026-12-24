@@ -1,0 +1,423 @@
+import { useEffect, useMemo, useState } from "react";
+import QRCode from "qrcode";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  ExternalLink,
+  Minus,
+  Plus,
+  QrCode,
+  ShieldCheck,
+  Smartphone,
+  X,
+} from "lucide-react";
+import type { BuyerProfile, OrderRecord, ProduceListing } from "../types";
+import { buildUpiPaymentUrl, formatInr, normalizeUpiAddress } from "../utils/security";
+import { ProduceImage } from "./ProduceImage";
+
+interface ReserveModalProps {
+  listing: ProduceListing | null;
+  currentBuyer: BuyerProfile | null;
+  onClose: () => void;
+  onConfirmOrder: (order: {
+    listing: ProduceListing;
+    quantityKg: number;
+    totalPrice: number;
+    paymentUtr: string;
+    fulfillment: "pickup" | "delivery";
+    buyerName: string;
+    buyerEmail: string;
+    note: string;
+  }) => Promise<OrderRecord>;
+}
+
+type CheckoutStep = "review" | "pay" | "confirmed";
+
+export function ReserveModal({
+  listing,
+  currentBuyer,
+  onClose,
+  onConfirmOrder,
+}: ReserveModalProps) {
+  const [step, setStep] = useState<CheckoutStep>("review");
+  const [qty, setQty] = useState(2);
+  const [fulfillment, setFulfillment] = useState<"pickup" | "delivery">("pickup");
+  const [buyerName, setBuyerName] = useState(currentBuyer?.fullName || "");
+  const [buyerEmail, setBuyerEmail] = useState(currentBuyer?.email || "");
+  const [note, setNote] = useState("");
+  const [paymentUtr, setPaymentUtr] = useState("");
+  const [qrUrl, setQrUrl] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmed, setConfirmed] = useState<OrderRecord | null>(null);
+
+  useEffect(() => {
+    if (listing) {
+      setStep("review");
+      setQty(Math.min(2, Math.max(1, listing.quantityKg)));
+      setFulfillment("pickup");
+      setBuyerName(currentBuyer?.fullName || "");
+      setBuyerEmail(currentBuyer?.email || "");
+      setNote("");
+      setPaymentUtr("");
+      setConfirmed(null);
+    }
+  }, [listing, currentBuyer]);
+
+  const deliveryFee = fulfillment === "delivery" ? 30 : 0;
+  const subtotal = listing ? qty * listing.farmerPricePerKg : 0;
+  const totalPayable = subtotal + deliveryFee;
+
+  const merchantUpi = useMemo(
+    () => (listing ? normalizeUpiAddress(listing.farmerPhone, "happyfarm@upi") : "happyfarm@upi"),
+    [listing]
+  );
+
+  const upiPayLink = useMemo(
+    () =>
+      listing
+        ? buildUpiPaymentUrl(
+            merchantUpi,
+            "HappyFarm",
+            totalPayable,
+            `HappyFarm ${listing.cropName} (${qty}kg)`
+          )
+        : "",
+    [merchantUpi, listing, totalPayable, qty]
+  );
+
+  useEffect(() => {
+    if (step !== "pay" || !upiPayLink) return;
+    let active = true;
+    QRCode.toDataURL(upiPayLink, {
+      width: 200,
+      margin: 1,
+      color: { dark: "#17261A", light: "#FFFFFF" },
+    })
+      .then((url) => {
+        if (active) setQrUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [step, upiPayLink]);
+
+  if (!listing) return null;
+
+  const handleProceed = (e: React.FormEvent) => {
+    e.preventDefault();
+    setStep("pay");
+  };
+
+  const handleCompletePayment = async () => {
+    setSubmitting(true);
+    try {
+      const record = await onConfirmOrder({
+        listing,
+        quantityKg: qty,
+        totalPrice: totalPayable,
+        paymentUtr: paymentUtr.trim(),
+        fulfillment,
+        buyerName: buyerName.trim() || "HappyFarm Buyer",
+        buyerEmail: buyerEmail.trim() || "buyer@example.com",
+        note: note.trim(),
+      });
+      setConfirmed(record);
+      setStep("confirmed");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Checkout for ${listing.cropName}`}
+    >
+      <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
+      <div className="relative w-full max-w-md bg-white border border-[#E5E0D5] rounded-2xl shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
+        <div className="px-5 py-4 border-b border-[#E5E0D5] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            {step === "pay" && (
+              <button
+                type="button"
+                onClick={() => setStep("review")}
+                className="p-1.5 rounded-lg text-[#506154] hover:bg-[#FAF7F0] cursor-pointer"
+                aria-label="Back to order details"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            )}
+            <h2 className="font-display text-lg font-semibold text-[#17261A]">
+              {step === "confirmed"
+                ? "Order Confirmed"
+                : step === "pay"
+                  ? "Complete Payment"
+                  : "Buy / Reserve Produce"}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center text-[#506154] hover:bg-[#FAF7F0] cursor-pointer"
+            aria-label="Close modal"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-5">
+          {step === "confirmed" && confirmed ? (
+            <div className="space-y-5 text-center py-2">
+              <CheckCircle2 className="w-12 h-12 text-[#1B5E20] mx-auto" />
+              <div>
+                <p className="text-xs font-medium text-[#1B5E20] tabular-nums">
+                  Order #{confirmed.orderId.slice(-6).toUpperCase()} · Paid
+                </p>
+                <h3 className="font-display text-2xl font-semibold text-[#17261A] mt-1">
+                  {confirmed.quantityKg} kg {confirmed.cropName}
+                </h3>
+                <p className="text-sm text-[#506154] mt-1 tabular-nums">
+                  {confirmed.farmerName} · {confirmed.farmerPhone}
+                </p>
+              </div>
+              <div className="text-left p-4 rounded-xl bg-[#FAF7F0] border border-[#E5E0D5] space-y-2 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-[#506154]">Buyer Email</span>
+                  <span className="font-medium text-[#17261A]">{confirmed.buyerEmail}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#506154]">Fulfillment</span>
+                  <span className="font-medium text-[#17261A]">
+                    {confirmed.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
+                  </span>
+                </div>
+                {confirmed.paymentUtr && (
+                  <div className="flex justify-between">
+                    <span className="text-[#506154]">Reference ID</span>
+                    <span className="font-medium text-[#17261A] tabular-nums">
+                      {confirmed.paymentUtr}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between pt-2 border-t border-[#E5E0D5]">
+                  <span className="font-semibold">Total Paid</span>
+                  <span className="font-semibold text-[#1B5E20] tabular-nums">
+                    {formatInr(confirmed.totalPrice)}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full min-h-[46px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl cursor-pointer"
+              >
+                Back to Marketplace
+              </button>
+            </div>
+          ) : step === "pay" ? (
+            <div className="space-y-4 text-center">
+              <div className="p-4 rounded-xl bg-[#FAF7F0] border border-[#E5E0D5] space-y-1">
+                <p className="text-xs text-[#506154]">Total Payable</p>
+                <p className="text-3xl font-semibold text-[#1B5E20] tabular-nums">
+                  {formatInr(totalPayable)}
+                </p>
+                <p className="text-xs text-[#506154]">
+                  {qty} kg {listing.cropName} · {listing.farmerName}
+                </p>
+              </div>
+
+              <div className="flex flex-col items-center gap-3 py-1">
+                {qrUrl ? (
+                  <img
+                    src={qrUrl}
+                    alt="UPI payment QR code"
+                    className="w-44 h-44 rounded-xl border border-[#E5E0D5] bg-white p-2"
+                  />
+                ) : (
+                  <div className="w-44 h-44 rounded-xl border border-[#E5E0D5] bg-white flex items-center justify-center">
+                    <QrCode className="w-10 h-10 text-[#506154]/50" />
+                  </div>
+                )}
+                <p className="text-xs text-[#506154]">
+                  Scan with any UPI app or tap below to pay on mobile
+                </p>
+              </div>
+
+              <a
+                href={upiPayLink}
+                className="w-full min-h-[44px] px-4 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 hover:bg-[#DCF0DE] text-[#1B5E20] text-sm font-semibold inline-flex items-center justify-center gap-2"
+              >
+                <Smartphone className="w-4 h-4" />
+                Open UPI App · {formatInr(totalPayable)}
+                <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+              </a>
+
+              <div className="text-left">
+                <label htmlFor="payment-utr" className="block text-xs font-medium text-[#506154] mb-1">
+                  Transaction Ref / UTR (optional)
+                </label>
+                <input
+                  id="payment-utr"
+                  type="text"
+                  value={paymentUtr}
+                  onChange={(e) => setPaymentUtr(e.target.value)}
+                  placeholder="Enter UPI reference ID if paid via QR"
+                  className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-xs tabular-nums"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleCompletePayment}
+                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {submitting
+                  ? "Confirming Order…"
+                  : `Confirm Payment · ${formatInr(totalPayable)}`}
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleProceed} className="space-y-4">
+              <div className="flex items-center gap-3.5 pb-4 border-b border-[#EFECE3]">
+                <div className="w-16 h-16 rounded-xl overflow-hidden bg-[#EFECE3] shrink-0">
+                  <ProduceImage
+                    src={listing.imageUrl}
+                    alt={listing.cropName}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div>
+                  <h3 className="font-display text-lg font-semibold text-[#17261A]">
+                    {listing.cropName}
+                  </h3>
+                  <p className="text-xs text-[#506154]">
+                    {listing.farmerName} · {listing.quantityKg} kg available
+                  </p>
+                  <p className="text-sm font-semibold text-[#1B5E20] tabular-nums">
+                    ₹{listing.farmerPricePerKg}/kg · {listing.healthScore}% Fresh
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-medium">Quantity (kg)</span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setQty((q) => Math.max(1, q - 1))}
+                    className="w-10 h-10 rounded-lg border border-[#D8D3C6] flex items-center justify-center cursor-pointer"
+                    aria-label="Decrease quantity"
+                  >
+                    <Minus className="w-4 h-4" />
+                  </button>
+                  <span className="w-8 text-center font-semibold tabular-nums">{qty}</span>
+                  <button
+                    type="button"
+                    onClick={() => setQty((q) => Math.min(listing.quantityKg, q + 1))}
+                    className="w-10 h-10 rounded-lg border border-[#D8D3C6] flex items-center justify-center cursor-pointer"
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFulfillment("pickup")}
+                  className={`min-h-[42px] rounded-xl border text-xs font-semibold cursor-pointer ${
+                    fulfillment === "pickup"
+                      ? "bg-[#EBF5EC] border-[#1B5E20] text-[#1B5E20]"
+                      : "border-[#E5E0D5] text-[#506154]"
+                  }`}
+                >
+                  Farm Pickup (Free)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFulfillment("delivery")}
+                  className={`min-h-[42px] rounded-xl border text-xs font-semibold cursor-pointer ${
+                    fulfillment === "delivery"
+                      ? "bg-[#EBF5EC] border-[#1B5E20] text-[#1B5E20]"
+                      : "border-[#E5E0D5] text-[#506154]"
+                  }`}
+                >
+                  Local Delivery (+₹30)
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#506154] mb-1">
+                    Buyer Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={buyerName}
+                    onChange={(e) => setBuyerName(e.target.value)}
+                    placeholder="Priya Nair"
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#506154] mb-1">
+                    Buyer Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={buyerEmail}
+                    onChange={(e) => setBuyerEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm"
+                  />
+                </div>
+              </div>
+
+              <input
+                type="text"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Pickup time or special note (optional)"
+                className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm"
+              />
+
+              <div className="p-4 rounded-xl bg-[#FAF7F0] border border-[#E5E0D5] text-sm space-y-1">
+                <div className="flex justify-between text-[#506154] tabular-nums">
+                  <span>
+                    {qty} kg × ₹{listing.farmerPricePerKg}
+                  </span>
+                  <span>{formatInr(subtotal)}</span>
+                </div>
+                {deliveryFee > 0 && (
+                  <div className="flex justify-between text-[#506154] tabular-nums">
+                    <span>Local delivery</span>
+                    <span>{formatInr(deliveryFee)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between pt-2 border-t border-[#E5E0D5] font-semibold text-[#17261A]">
+                  <span>Total Payable</span>
+                  <span className="tabular-nums text-[#1B5E20]">{formatInr(totalPayable)}</span>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl cursor-pointer"
+              >
+                Pay {formatInr(totalPayable)} Now
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
