@@ -160,18 +160,24 @@ function normalizeProduceResult(raw: Partial<ProduceEvaluationResult>): ProduceE
       crop_name: raw.crop_name || "",
       category,
       health_score: 0,
+      quality_score: 0,
       quality_grade: "Rejected",
       edibility_status: "Not Safe to Sell",
       is_sellable: false,
+      visible_defects: Array.isArray(raw.visible_defects) ? raw.visible_defects : ["Unidentifiable image"],
+      freshness_assessment: "Unable to assess — please upload a clearer crop photo.",
+      cleanliness: "Unable to assess.",
       inspection_points: Array.isArray(raw.inspection_points) ? raw.inspection_points.slice(0, 3) : [],
+      detailed_inspection_report: raw.detailed_inspection_report || BLUR_WARNING_MESSAGE,
       estimated_price_min_inr: 0,
       estimated_price_max_inr: 0,
       estimated_price_suggested_inr: 0,
       shelf_life_note: "Retake required",
+      model_used: raw.model_used,
     };
   }
 
-  const rawHealth = Math.round(Number(raw.health_score) || 75);
+  const rawHealth = Math.round(Number(raw.quality_score ?? raw.health_score) || 75);
   const unsafe = raw.edibility_status === "Not Safe to Sell" || rawHealth < 40;
   const needsLight = Boolean(raw.needs_better_lighting_or_focus);
 
@@ -184,14 +190,22 @@ function normalizeProduceResult(raw: Partial<ProduceEvaluationResult>): ProduceE
       crop_name: raw.crop_name || "Agricultural Crop",
       category,
       health_score: Math.max(0, Math.min(100, rawHealth)),
+      quality_score: Math.max(0, Math.min(100, rawHealth)),
       quality_grade: "Rejected",
       edibility_status: "Not Safe to Sell",
       is_sellable: false,
+      visible_defects: Array.isArray(raw.visible_defects) && raw.visible_defects.length > 0
+        ? raw.visible_defects.slice(0, 5)
+        : ["Severe spoilage or damage detected"],
+      freshness_assessment: raw.freshness_assessment || "Not suitable for market sale.",
+      cleanliness: raw.cleanliness || "Needs inspection.",
       inspection_points: Array.isArray(raw.inspection_points) ? raw.inspection_points.slice(0, 3) : [],
+      detailed_inspection_report: raw.detailed_inspection_report || "Rejected during AI quality inspection.",
       estimated_price_min_inr: 0,
       estimated_price_max_inr: 0,
       estimated_price_suggested_inr: 0,
       shelf_life_note: raw.shelf_life_note || "Not safe for market sale",
+      model_used: raw.model_used,
     };
   }
 
@@ -220,18 +234,29 @@ function normalizeProduceResult(raw: Partial<ProduceEvaluationResult>): ProduceE
     crop_name: (raw.crop_name || "Fresh Agricultural Crop").trim(),
     category,
     health_score: healthScore,
+    quality_score: healthScore,
     quality_grade: qualityGrade,
     edibility_status:
       raw.edibility_status === "Consume Soon" ? "Consume Soon" : "Safe & Healthy to Eat",
     is_sellable: true,
+    visible_defects:
+      Array.isArray(raw.visible_defects) && raw.visible_defects.length > 0
+        ? raw.visible_defects.slice(0, 5)
+        : ["None visibly detected"],
+    freshness_assessment: raw.freshness_assessment || "Fresh based on visual inspection.",
+    cleanliness: raw.cleanliness || "Visually clean.",
     inspection_points:
       Array.isArray(raw.inspection_points) && raw.inspection_points.length > 0
         ? raw.inspection_points.slice(0, 3)
         : ["Clean visual appearance consistent with healthy market quality."],
+    detailed_inspection_report:
+      raw.detailed_inspection_report ||
+      `${raw.crop_name || "Crop"} scored ${healthScore}/100 (${qualityGrade}) based on visible freshness and cleanliness.`,
     estimated_price_min_inr: minP,
     estimated_price_max_inr: maxP,
     estimated_price_suggested_inr: sugP,
     shelf_life_note: raw.shelf_life_note || "Standard storage window",
+    model_used: raw.model_used,
   };
 }
 
@@ -258,27 +283,35 @@ export async function evaluateProduceWithAI(
 
   // 1. Try backend API first with safe text-first JSON parsing
   let serverFailure = "";
+  let serverStatus = 0;
   try {
     const resp = await fetch("/api/evaluate-produce", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+    serverStatus = resp.status;
     const parsed = await safeParseJsonResponse<ProduceEvaluationResult>(resp);
     if (parsed.ok && parsed.data) {
       return normalizeProduceResult(parsed.data);
     }
     serverFailure = parsed.error || `API HTTP ${parsed.status}`;
+    // Don't swallow explicit image validation (400/413) or rate-limit (429) errors from server
+    if (serverStatus === 400 || serverStatus === 413 || serverStatus === 429) {
+      throw new Error(serverFailure);
+    }
   } catch (err) {
+    if (serverStatus === 400 || serverStatus === 413 || serverStatus === 429) {
+      throw err instanceof Error ? err : new Error(serverFailure);
+    }
     serverFailure = err instanceof Error ? err.message : "Network error reaching /api/evaluate-produce";
   }
 
-  // 2. Client-side Gemini Vision fallback when /api/... returns 404/500 on Vercel
+  // 2. Optional client-side Gemini Vision fallback ONLY when VITE_GEMINI_API_KEY is explicitly configured
+  //    (never exposes the server-side GEMINI_API_KEY in frontend JavaScript)
   const clientKey = getClientGeminiApiKey();
   if (!clientKey) {
-    throw new Error(
-      `AI Quality Check endpoint unavailable (${serverFailure}). Add GEMINI_API_KEY on the server or VITE_GEMINI_API_KEY in environment variables.`
-    );
+    throw new Error(serverFailure || "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY to the root .env file and restart the server.");
   }
 
   const contextLines = [
@@ -676,34 +709,50 @@ export async function analyzeFarmForAgroTwin(
     ? await compressImageForAI(input.imageDataUrl, 800, 0.75)
     : null;
 
-  // 1. Try backend endpoint first with safe text-first JSON parsing
+  // 1. Call server-side Gemini endpoint (/api/analyze-farm)
+  let serverFailure = "";
+  let serverStatus = 0;
   try {
     const resp = await fetch("/api/analyze-farm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         imageBase64: compressed,
+        mimeType: "image/jpeg",
         soilInputs: input.soilInputs,
         farmerName: input.farmerName,
         location: input.location,
       }),
     });
+    serverStatus = resp.status;
     const parsed = await safeParseJsonResponse<AgroTwinAnalysisResult>(resp);
     if (parsed.ok && parsed.data) {
       return normalizeAgroTwinResult(parsed.data, "gemini_server");
     }
-  } catch {
-    // Fall through to client Gemini or local simulation
+    serverFailure = parsed.error || `API HTTP ${parsed.status}`;
+    if (serverStatus === 400 || serverStatus === 413 || serverStatus === 429) {
+      throw new Error(serverFailure);
+    }
+  } catch (err) {
+    if (serverStatus === 400 || serverStatus === 413 || serverStatus === 429) {
+      throw err instanceof Error ? err : new Error(serverFailure);
+    }
+    serverFailure = err instanceof Error ? err.message : "Network error reaching /api/analyze-farm";
   }
 
-  // 2. Try direct browser Gemini Vision API if key configured
+  // 2. Optional client-side Gemini fallback ONLY when VITE_GEMINI_API_KEY is explicitly set
   const clientKey = getClientGeminiApiKey();
-  if (clientKey) {
-    try {
-      const systemInstruction =
-        "You are an expert Indian precision-agronomy AI powering HappyFarm AgroTwin 3D Digital Twin. Analyze farm field/soil photos and soil metrics to produce accurate zone-by-zone health scores and profitable crop predictions in strict JSON.";
+  if (!clientKey) {
+    throw new Error(
+      serverFailure ||
+        "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY to the root .env file and restart the server."
+    );
+  }
 
-      const promptText = `Analyze this farm field / soil plot for ${input.farmerName} in ${input.location || "India"}.
+  const systemInstruction =
+    "You are an expert Indian precision-agronomy AI powering HappyFarm AgroTwin 3D Digital Twin. Analyze farm field/soil photos and soil metrics to produce accurate zone-by-zone health scores and profitable crop predictions in strict JSON.";
+
+  const promptText = `Analyze this farm field / soil plot for ${input.farmerName} in ${input.location || "India"}.
 Soil Inputs:
 - Soil Type: ${input.soilInputs.soilType || "Not specified"}
 - pH: ${input.soilInputs.ph || "Not specified"}
@@ -721,73 +770,11 @@ Return a single JSON object with:
   "cropPredictions": [3 most profitable & climate-suitable crops, each with: { "cropName": string, "category": string, "suitabilityScore": 60..99, "expectedYieldPerAcre": string, "estimatedProfitPerAcreInr": number, "irrigationSchedule": string, "fertilizerAdvice": string, "reason": string }]
 }`;
 
-      const raw = await callGeminiDirectJson<AgroTwinAnalysisResult>(
-        clientKey,
-        systemInstruction,
-        promptText,
-        compressed
-      );
-      return normalizeAgroTwinResult(raw, "gemini_client");
-    } catch {
-      // Fall through to local agronomic simulation
-    }
-  }
-
-  // 3. Honest local agronomic simulation using canvas vegetation index + soil inputs
-  const scores = await sampleImageGreenness(compressed);
-  const phVal = Number(input.soilInputs.ph) || 6.8;
-  const nVal = Number(input.soilInputs.nitrogen) || 240;
-  const phBonus = phVal >= 6.0 && phVal <= 7.6 ? 5 : -5;
-  const nBonus = nVal >= 220 ? 4 : -3;
-
-  const zoneNames = [
-    "Plot A — North-West",
-    "Plot B — North-Center",
-    "Plot C — North-East",
-    "Plot D — Center-West",
-    "Plot E — Central Basin",
-    "Plot F — Center-East",
-    "Plot G — South-West",
-    "Plot H — South-Center",
-    "Plot I — South-East",
-  ];
-
-  const zones: AgroTwinZone[] = scores.map((base, i) => {
-    const health = Math.max(38, Math.min(96, base + phBonus + (i % 2 === 0 ? nBonus : 0)));
-    const moisture = Math.max(30, Math.min(95, health + (i < 3 ? 4 : i > 5 ? -10 : -2)));
-    const fertility = Math.max(40, Math.min(96, health + (i % 3 === 0 ? 5 : -2)));
-    const status: AgroTwinZone["status"] =
-      health >= 80 ? "optimal" : health >= 62 ? "moderate" : "needs_water";
-    return {
-      zoneId: `plot-${String.fromCharCode(65 + i)}`,
-      name: zoneNames[i],
-      row: Math.floor(i / 3),
-      col: i % 3,
-      healthScore: health,
-      moistureScore: moisture,
-      fertilityScore: fertility,
-      status,
-      note:
-        status === "optimal"
-          ? "Lush canopy cover, balanced pH, and optimal moisture retention."
-          : status === "moderate"
-            ? "Healthy baseline; add organic compost or light NPK boost."
-            : "Lower vegetation index / drier soil patch — schedule drip irrigation.",
-    };
-  });
-
-  const bestZone = [...zones].sort((a, b) => b.healthScore - a.healthScore)[0];
-  const weakZone = [...zones].sort((a, b) => a.healthScore - b.healthScore)[0];
-  const overall = Math.round(zones.reduce((s, z) => s + z.healthScore, 0) / zones.length);
-
-  return {
-    overallHealthScore: overall,
-    bestZoneHeadline: `${bestZone.name} — High Fertility & Optimal Moisture (${bestZone.healthScore}/100)`,
-    verdictSummary: `${bestZone.name} shows the healthiest canopy & moisture profile (${bestZone.healthScore}/100) — best suited for your highest-value crop rows. Meanwhile, ${weakZone.name} (${weakZone.healthScore}/100) shows drier stress signals and should receive priority irrigation and mulching.`,
-    soilAssessment: `${input.soilInputs.soilType || "Mixed Loam"} soil · pH ${phVal.toFixed(1)} · ${phVal >= 6.0 && phVal <= 7.6 ? "Ideal nutrient uptake range" : "Consider lime/gypsum pH balancing"} (${input.soilInputs.acreage || "2.5"} acres mapped).`,
-    irrigationPriority: `Prioritize drip lines on ${weakZone.name} (+25% water duration). Maintain steady morning cycles for optimal zones.`,
-    zones,
-    cropPredictions: buildLocalCrops(input.soilInputs.soilType || "Black Cotton Soil (Regur)", phVal),
-    analysisSource: "local_simulation",
-  };
+  const raw = await callGeminiDirectJson<AgroTwinAnalysisResult>(
+    clientKey,
+    systemInstruction,
+    promptText,
+    compressed
+  );
+  return normalizeAgroTwinResult(raw, "gemini_client");
 }

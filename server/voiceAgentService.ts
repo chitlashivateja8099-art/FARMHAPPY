@@ -1,6 +1,6 @@
 import crypto from "crypto";
-import { GoogleGenAI } from "@google/genai";
 import { queueAndSendEmailNotification } from "./emailService.ts";
+import { generateGeminiJson, isGeminiConfigured } from "./geminiClient.ts";
 import { getSupabaseAdmin } from "./supabaseAdmin.ts";
 
 export const FEEDBACK_QUESTIONS = [
@@ -66,7 +66,7 @@ export function getVoiceAgentStatus() {
     agentName: "HappyFarm Voice Assistant",
     supportedLanguages: ["en-IN", "hi-IN", "te-IN"],
     twilioConfigured: isTwilioConfigured(),
-    geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
+    geminiConfigured: isGeminiConfigured(),
     mobileAlertConfigured: Boolean(getNotificationMobileNumber() && isTwilioConfigured()),
     whatsappConfigured: Boolean((process.env.TWILIO_WHATSAPP_NUMBER || "").trim() && isTwilioConfigured()),
     publicBaseUrl: getPublicBaseUrl(),
@@ -334,12 +334,9 @@ export async function summarizeFeedbackTranscript(
   wouldPurchaseAgain: boolean | null;
   suggestions: string;
 }> {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const formatted = transcript.map((t, i) => `Q${i + 1}: ${t.question}\nA${i + 1}: ${t.answer}`).join("\n\n");
-
-  if (!apiKey) {
+  if (!isGeminiConfigured()) {
     return {
-      aiSummary: `Captured ${transcript.length} spoken responses for ${cropName}. Connect GEMINI_API_KEY for automated sentiment scoring and summary.`,
+      aiSummary: `Captured ${transcript.length} spoken responses for ${cropName}. Configure GEMINI_API_KEY in root .env for automated sentiment scoring and summary.`,
       satisfactionScore: 0,
       receivedSuccessfully: null,
       qualitySatisfied: null,
@@ -352,22 +349,21 @@ export async function summarizeFeedbackTranscript(
   }
 
   try {
-    const ai = new GoogleGenAI({ apiKey });
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      system_instruction:
+    const { data: parsed } = await generateGeminiJson<{
+      aiSummary?: string;
+      satisfactionScore?: number;
+      receivedSuccessfully?: boolean | null;
+      qualitySatisfied?: boolean | null;
+      wasFresh?: boolean | null;
+      priceReasonable?: boolean | null;
+      farmerExperience?: string;
+      wouldPurchaseAgain?: boolean | null;
+      suggestions?: string;
+    }>({
+      systemInstruction:
         "You summarize HappyFarm buyer voice feedback calls (responses may be in English, Hindi, or Telugu). Return ONLY valid JSON. Never fabricate claims absent from the buyer's answers.",
-      input: [
-        {
-          type: "text",
-          text: `Analyze this buyer post-delivery feedback for ${cropName}:\n\n${formatted}\n\nReturn JSON:\n{\n  "aiSummary": "Concise 2-3 sentence summary",\n  "satisfactionScore": integer 0-100,\n  "receivedSuccessfully": boolean or null,\n  "qualitySatisfied": boolean or null,\n  "wasFresh": boolean or null,\n  "priceReasonable": boolean or null,\n  "farmerExperience": "short note",\n  "wouldPurchaseAgain": boolean or null,\n  "suggestions": "short note"\n}`,
-        },
-      ],
-      store: false,
-      response_format: { type: "text", mime_type: "application/json" },
+      promptText: `Analyze this buyer post-delivery feedback for ${cropName}:\n\n${formatted}\n\nReturn JSON:\n{\n  "aiSummary": "Concise 2-3 sentence summary",\n  "satisfactionScore": integer 0-100,\n  "receivedSuccessfully": boolean or null,\n  "qualitySatisfied": boolean or null,\n  "wasFresh": boolean or null,\n  "priceReasonable": boolean or null,\n  "farmerExperience": "short note",\n  "wouldPurchaseAgain": boolean or null,\n  "suggestions": "short note"\n}`,
     });
-    const text = interaction.output_text?.trim() || "{}";
-    const parsed = JSON.parse(text);
     return {
       aiSummary: String(parsed.aiSummary || "Feedback completed."),
       satisfactionScore: Math.max(0, Math.min(100, Math.round(Number(parsed.satisfactionScore) || 75))),

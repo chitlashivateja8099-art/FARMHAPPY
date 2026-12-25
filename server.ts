@@ -1,15 +1,26 @@
-import "dotenv/config";
+import dotenv from "dotenv";
 import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { GoogleGenAI } from "@google/genai";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+// Explicitly load project root .env BEFORE initializing Gemini/Supabase/Twilio modules
+dotenv.config({ path: path.resolve(__dirname, ".env") });
+
 import {
   isEmailProviderConfigured,
   queueAndSendEmailNotification,
   retryFailedNotifications,
 } from "./server/emailService.ts";
+import {
+  generateGeminiJson,
+  isGeminiConfigured,
+  mapGeminiError,
+  parseInlineImageInput,
+} from "./server/geminiClient.ts";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "./server/supabaseAdmin.ts";
 import {
   buildConsentTwiML,
@@ -21,9 +32,6 @@ import {
   schedulePostDeliveryFeedbackCall,
   summarizeFeedbackTranscript,
 } from "./server/voiceAgentService.ts";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
@@ -48,99 +56,11 @@ function cleanOldSessions() {
   }
 }
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { "User-Agent": "happyfarm-app" } },
-});
-
 const BLUR_WARNING_MESSAGE =
   "Image is completely blank, pitch black, or unidentifiable. Please take a photo showing your produce and try again.";
 
 const SOFT_LIGHTING_TIP =
   "Tip: Lighting/focus is slightly soft—use a phone rear camera in brighter light for an even higher confidence score.";
-
-const PRODUCE_EVALUATION_SCHEMA = {
-  type: "object",
-  properties: {
-    is_clear: { type: "boolean" },
-    needs_better_lighting_or_focus: { type: "boolean" },
-    rejection_reason: {
-      type: "string",
-      enum: ["none", "blurry", "dark", "obstructed", "not_produce"],
-    },
-    clarity_feedback: { type: "string" },
-    crop_name: { type: "string" },
-    category: {
-      type: "string",
-      enum: [
-        "Vegetable",
-        "Fruit",
-        "Grain",
-        "Leafy Greens",
-        "Spice / Root",
-        "Cash Crop / Cotton",
-        "Pulse / Legume",
-      ],
-    },
-    health_score: { type: "integer" },
-    quality_grade: {
-      type: "string",
-      enum: [
-        "Grade A: Premium Fresh",
-        "Grade B: Good / Ripe",
-        "Grade C: Fair / Quick Sale",
-        "Rejected",
-      ],
-    },
-    edibility_status: {
-      type: "string",
-      enum: ["Safe & Healthy to Eat", "Consume Soon", "Not Safe to Sell"],
-    },
-    is_sellable: { type: "boolean" },
-    inspection_points: { type: "array", items: { type: "string" } },
-    estimated_price_min_inr: { type: "integer" },
-    estimated_price_max_inr: { type: "integer" },
-    estimated_price_suggested_inr: { type: "integer" },
-    shelf_life_note: { type: "string" },
-  },
-  required: [
-    "is_clear",
-    "needs_better_lighting_or_focus",
-    "rejection_reason",
-    "clarity_feedback",
-    "crop_name",
-    "category",
-    "health_score",
-    "quality_grade",
-    "edibility_status",
-    "is_sellable",
-    "inspection_points",
-    "estimated_price_min_inr",
-    "estimated_price_max_inr",
-    "estimated_price_suggested_inr",
-    "shelf_life_note",
-  ],
-};
-
-function sanitizeImagePayload(imageBase64: string, mimeType?: string): { data: string; mime: string } {
-  const allowedMimes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
-  if (imageBase64.startsWith("data:")) {
-    const match = imageBase64.match(/^data:([^;]+);base64,(.+)$/s);
-    if (!match) {
-      throw new Error("Invalid base64 image data URL format.");
-    }
-    const detectedMime = match[1].toLowerCase();
-    return {
-      mime: allowedMimes.includes(detectedMime) ? detectedMime : "image/jpeg",
-      data: match[2].trim(),
-    };
-  }
-  const normalizedMime = (mimeType || "image/jpeg").toLowerCase();
-  return {
-    mime: allowedMimes.includes(normalizedMime) ? normalizedMime : "image/jpeg",
-    data: imageBase64.trim(),
-  };
-}
 
 const app = express();
 app.use(express.json({ limit: "15mb" }));
@@ -151,29 +71,27 @@ app.get("/api/system/status", (_req, res) => {
   return res.json({
     supabaseServerConfigured: isSupabaseAdminConfigured(),
     emailProviderConfigured: isEmailProviderConfigured(),
-    geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
+    geminiConfigured: isGeminiConfigured(),
     voiceAgent: getVoiceAgentStatus(),
   });
 });
 
-// ---- AI Produce Evaluation (All Crops: Cotton, Grains, Pulses, Fruits, Vegetables) ----
+// ---- AI Produce Evaluation (All Crops: Cotton, Grains, Pulses, Fruits, Vegetables, Spices, Leafy Greens) ----
 app.post("/api/evaluate-produce", async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!isGeminiConfigured()) {
       return res.status(503).json({
-        error: "Gemini API key is not configured on the server.",
+        code: "MISSING_API_KEY",
+        error:
+          "GEMINI_API_KEY is not configured on the server. Add your Gemini API key to the root .env file and restart the server.",
       });
     }
 
     const { imageBase64, mimeType, cropHint, quantityKg, location } = req.body ?? {};
-    if (!imageBase64 || typeof imageBase64 !== "string") {
-      return res.status(400).json({ error: "Please capture or upload a produce photo first." });
-    }
-
-    const { data, mime } = sanitizeImagePayload(imageBase64, typeof mimeType === "string" ? mimeType : undefined);
-    if (data.length < 100) {
-      return res.status(400).json({ error: "Image file appears empty or corrupted." });
-    }
+    const image = parseInlineImageInput(
+      typeof imageBase64 === "string" ? imageBase64 : "",
+      typeof mimeType === "string" ? mimeType : "image/jpeg"
+    );
 
     const safeCropHint = typeof cropHint === "string" ? cropHint.trim().slice(0, 80) : "";
     const safeLocation = typeof location === "string" ? location.trim().slice(0, 120) : "";
@@ -190,84 +108,170 @@ app.post("/api/evaluate-produce", async (req, res) => {
     const promptText = `Inspect this farmer's agricultural crop or produce photo in two tolerant, practical steps.
 
 STEP 1 — Recognizability Check:
-- Accept ANY agricultural crop or produce—including cash crops like Cotton (Kapas), grains (wheat/paddy/maize), pulses/legumes, fruits, vegetables, leafy greens, spices, or roots—even with normal smartphone compression or slight softness.
+- Accept ANY agricultural crop or produce—including cash crops like Cotton (Kapas), grains (wheat/paddy/maize/millets), pulses/legumes (dal/beans/chickpeas), vegetables, fruits, spices/roots, and leafy greens—even with normal smartphone compression or slight softness.
+- If slightly soft or dim but recognizable, set is_clear=true and needs_better_lighting_or_focus=true.
 - Only reject (is_clear=false) if pitch black, completely blank, solid color, or contains zero recognizable crop/produce.
 
-STEP 2 — Crop Quality, Cleanliness, Moisture/Mold Check & INR Mandi/Retail Price Estimation:
-- For Cotton / Cash Crops: fiber brightness & cleanliness, trash/stain absence, moisture dryness, no mold/bollworm damage.
-- For Grains & Pulses: grain uniformity, cleanliness, moisture dryness, broken ratio, no weevil/mold.
-- For Fruits, Vegetables, Leafy Greens & Spices: color vibrancy, firmness, blemishes, freshness, no mold/rot.
-- Map health_score (0–100) to quality_grade: 85–100 Grade A, 65–84 Grade B, 40–64 Grade C, <40 Rejected.
-- For safe/clean non-edible cash crops like Cotton, set edibility_status to "Safe & Healthy to Eat" so listings pass validation.
-- Provide 3 crisp inspection_points covering cleanliness/fiber quality, moisture/mold absence, and appearance.
-- Estimate realistic Indian mandi/retail INR (₹/kg) prices (min, max, suggested).
-- Provide a brief shelf_life_note.
+STEP 2 — Comprehensive Crop Quality Evaluation & Indian Mandi/Retail Price Estimation:
+- Crop-specific criteria:
+  * Cotton / Cash Crops: fiber brightness & whiteness, leaf-trash/stain absence, boll maturity, dryness, and absence of pink bollworm or mold.
+  * Grains & Pulses: uniformity, broken/shrivelled grain ratio, dust cleanliness, moisture dryness, weevil/mold absence.
+  * Vegetables, Fruits, Leafy Greens & Spices: color vibrancy, firmness, blemishes/bruising, leaf turgor/freshness, moisture/mold absence.
+- Map quality_score / health_score (0–100) to quality_grade:
+  * 85–100: "Grade A: Premium Fresh"
+  * 65–84: "Grade B: Good / Ripe"
+  * 40–64: "Grade C: Fair / Quick Sale"
+  * Below 40 or severe mold/rot/pest damage: "Rejected"
+- Category MUST be one of: "Vegetable", "Fruit", "Grain", "Leafy Greens", "Spice / Root", "Cash Crop / Cotton", "Pulse / Legume".
+- For safe, clean non-edible cash crops like Cotton, set edibility_status="Safe & Healthy to Eat" so listings pass validation cleanly.
+- Do NOT fabricate lab certifications, organic claims, or pesticide-free status. Base assessment strictly on visible cues.
+
+Return a single JSON object with EXACT keys:
+{
+  "is_clear": boolean,
+  "needs_better_lighting_or_focus": boolean,
+  "rejection_reason": "none" | "blurry" | "dark" | "obstructed" | "not_produce",
+  "clarity_feedback": string,
+  "crop_name": string,
+  "category": "Vegetable" | "Fruit" | "Grain" | "Leafy Greens" | "Spice / Root" | "Cash Crop / Cotton" | "Pulse / Legume",
+  "health_score": integer (0-100),
+  "quality_score": integer (0-100),
+  "quality_grade": "Grade A: Premium Fresh" | "Grade B: Good / Ripe" | "Grade C: Fair / Quick Sale" | "Rejected",
+  "edibility_status": "Safe & Healthy to Eat" | "Consume Soon" | "Not Safe to Sell",
+  "is_sellable": boolean,
+  "visible_defects": string[] (specific visible defects, or ["None visibly detected"]),
+  "freshness_assessment": string (concise freshness/moisture evaluation),
+  "cleanliness": string (fiber/crop/surface cleanliness evaluation),
+  "inspection_points": string[] (3 crisp visual inspection bullet points),
+  "detailed_inspection_report": string (detailed 2-4 sentence inspection report covering appearance, defects, freshness, cleanliness, and market readiness),
+  "estimated_price_min_inr": integer,
+  "estimated_price_max_inr": integer,
+  "estimated_price_suggested_inr": integer,
+  "shelf_life_note": string
+}
 
 ${contextLines}`;
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      system_instruction:
-        "You are an expert Indian agricultural quality inspector and mandi pricing analyst. Respond strictly in the requested JSON schema.",
-      input: [
-        { type: "image", mime_type: mime, data },
-        { type: "text", text: promptText },
-      ],
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: PRODUCE_EVALUATION_SCHEMA,
-      },
+    const { data: parsed, modelUsed } = await generateGeminiJson<Record<string, any>>({
+      systemInstruction:
+        "You are an expert Indian agricultural quality grader and mandi pricing analyst. Evaluate any agricultural crop strictly from visual evidence. Respond ONLY with a valid JSON object matching all requested keys.",
+      promptText,
+      image,
+      temperature: 0.2,
     });
 
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      return res.status(502).json({ error: "Vision AI returned an empty response." });
-    }
-
-    const parsed = JSON.parse(rawText);
     if (!parsed.is_clear) {
-      parsed.needs_better_lighting_or_focus = false;
-      parsed.is_sellable = false;
-      parsed.health_score = 0;
-      parsed.quality_grade = "Rejected";
-      parsed.edibility_status = "Not Safe to Sell";
-      parsed.clarity_feedback = BLUR_WARNING_MESSAGE;
-      parsed.inspection_points = Array.isArray(parsed.inspection_points) ? parsed.inspection_points.slice(0, 3) : [];
-    } else if (parsed.edibility_status === "Not Safe to Sell" || parsed.health_score < 40) {
-      parsed.is_sellable = false;
-      parsed.quality_grade = "Rejected";
-      parsed.edibility_status = "Not Safe to Sell";
-      if (parsed.needs_better_lighting_or_focus) parsed.clarity_feedback = SOFT_LIGHTING_TIP;
-    } else {
-      parsed.is_sellable = true;
-      if (parsed.needs_better_lighting_or_focus) parsed.clarity_feedback = SOFT_LIGHTING_TIP;
-      parsed.health_score = Math.max(40, Math.min(100, Math.round(Number(parsed.health_score) || 75)));
-      const minP = Math.max(1, Math.round(Number(parsed.estimated_price_min_inr) || 25));
-      const maxP = Math.max(minP, Math.round(Number(parsed.estimated_price_max_inr) || minP + 15));
-      const sugP = Math.min(maxP, Math.max(minP, Math.round(Number(parsed.estimated_price_suggested_inr) || Math.round((minP + maxP) / 2))));
-      parsed.estimated_price_min_inr = minP;
-      parsed.estimated_price_max_inr = maxP;
-      parsed.estimated_price_suggested_inr = sugP;
-      parsed.inspection_points = Array.isArray(parsed.inspection_points) ? parsed.inspection_points.slice(0, 3) : [];
+      return res.json({
+        is_clear: false,
+        needs_better_lighting_or_focus: false,
+        rejection_reason: parsed.rejection_reason || "blurry",
+        clarity_feedback: BLUR_WARNING_MESSAGE,
+        crop_name: "",
+        category: parsed.category || "Vegetable",
+        health_score: 0,
+        quality_score: 0,
+        quality_grade: "Rejected",
+        edibility_status: "Not Safe to Sell",
+        is_sellable: false,
+        visible_defects: Array.isArray(parsed.visible_defects) ? parsed.visible_defects : ["Image not recognizable"],
+        freshness_assessment: "Unable to assess — please upload a clearer crop photo.",
+        cleanliness: "Unable to assess.",
+        inspection_points: Array.isArray(parsed.inspection_points) ? parsed.inspection_points.slice(0, 3) : [],
+        detailed_inspection_report: BLUR_WARNING_MESSAGE,
+        estimated_price_min_inr: 0,
+        estimated_price_max_inr: 0,
+        estimated_price_suggested_inr: 0,
+        shelf_life_note: "Retake required",
+        model_used: modelUsed,
+      });
     }
 
-    return res.json(parsed);
-  } catch (err: any) {
-    console.error("[evaluate-produce] Error:", err?.message || err);
-    const status = typeof err?.status === "number" ? err.status : 500;
-    return res.status(status >= 400 && status < 600 ? status : 500).json({
-      error: err?.message || "Failed to evaluate produce photo.",
+    const rawScore = Math.round(Number(parsed.quality_score ?? parsed.health_score) || 75);
+    if (parsed.edibility_status === "Not Safe to Sell" || rawScore < 40) {
+      return res.json({
+        ...parsed,
+        is_clear: true,
+        is_sellable: false,
+        health_score: Math.max(0, Math.min(100, rawScore)),
+        quality_score: Math.max(0, Math.min(100, rawScore)),
+        quality_grade: "Rejected",
+        edibility_status: "Not Safe to Sell",
+        clarity_feedback: parsed.needs_better_lighting_or_focus ? SOFT_LIGHTING_TIP : parsed.clarity_feedback || "Photo accepted.",
+        visible_defects: Array.isArray(parsed.visible_defects) && parsed.visible_defects.length > 0
+          ? parsed.visible_defects.slice(0, 5)
+          : ["Severe visible spoilage, mold, or damage detected"],
+        freshness_assessment: String(parsed.freshness_assessment || "Unsuitable for market sale."),
+        cleanliness: String(parsed.cleanliness || "Needs inspection."),
+        inspection_points: Array.isArray(parsed.inspection_points) ? parsed.inspection_points.slice(0, 3) : [],
+        detailed_inspection_report: String(parsed.detailed_inspection_report || "Crop rejected during visual quality safety check."),
+        model_used: modelUsed,
+      });
+    }
+
+    const score = Math.max(40, Math.min(100, rawScore));
+    const minP = Math.max(1, Math.round(Number(parsed.estimated_price_min_inr) || 25));
+    const maxP = Math.max(minP, Math.round(Number(parsed.estimated_price_max_inr) || minP + 15));
+    const sugP = Math.min(maxP, Math.max(minP, Math.round(Number(parsed.estimated_price_suggested_inr) || Math.round((minP + maxP) / 2))));
+    const qualityGrade =
+      parsed.quality_grade && parsed.quality_grade !== "Rejected"
+        ? parsed.quality_grade
+        : score >= 85
+          ? "Grade A: Premium Fresh"
+          : score >= 65
+            ? "Grade B: Good / Ripe"
+            : "Grade C: Fair / Quick Sale";
+
+    return res.json({
+      is_clear: true,
+      needs_better_lighting_or_focus: Boolean(parsed.needs_better_lighting_or_focus),
+      rejection_reason: "none",
+      clarity_feedback: parsed.needs_better_lighting_or_focus ? SOFT_LIGHTING_TIP : parsed.clarity_feedback || "Photo is clear.",
+      crop_name: String(parsed.crop_name || safeCropHint || "Agricultural Crop").trim(),
+      category: parsed.category || "Vegetable",
+      health_score: score,
+      quality_score: score,
+      quality_grade: qualityGrade,
+      edibility_status: parsed.edibility_status === "Consume Soon" ? "Consume Soon" : "Safe & Healthy to Eat",
+      is_sellable: true,
+      visible_defects:
+        Array.isArray(parsed.visible_defects) && parsed.visible_defects.length > 0
+          ? parsed.visible_defects.slice(0, 5).map(String)
+          : ["None visibly detected"],
+      freshness_assessment: String(
+        parsed.freshness_assessment || "Appears fresh and suitable for direct sale based on visual inspection."
+      ),
+      cleanliness: String(
+        parsed.cleanliness || "Visually clean with minimal expected field residue."
+      ),
+      inspection_points:
+        Array.isArray(parsed.inspection_points) && parsed.inspection_points.length > 0
+          ? parsed.inspection_points.slice(0, 3).map(String)
+          : ["Clean visual appearance consistent with healthy market quality."],
+      detailed_inspection_report: String(
+        parsed.detailed_inspection_report ||
+          `${parsed.crop_name || "Crop"} scored ${score}/100 (${qualityGrade}) based on visible appearance, freshness, and cleanliness.`
+      ),
+      estimated_price_min_inr: minP,
+      estimated_price_max_inr: maxP,
+      estimated_price_suggested_inr: sugP,
+      shelf_life_note: String(parsed.shelf_life_note || "Standard storage window"),
+      model_used: modelUsed,
     });
+  } catch (err: any) {
+    const mapped = mapGeminiError(err);
+    console.error(`[evaluate-produce] ${mapped.code}:`, mapped.message);
+    return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
 
 // ---- AI Product Intelligence (Detailed Fruit/Crop Information) ----
 app.post("/api/product-intelligence", async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(503).json({ error: "Gemini API key is not configured on the server." });
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        code: "MISSING_API_KEY",
+        error: "GEMINI_API_KEY is not configured on the server.",
+      });
     }
     const { cropName, category, grade, healthScore, location, visualSummary } = req.body ?? {};
     if (!cropName || typeof cropName !== "string") {
@@ -308,34 +312,37 @@ Return JSON with exact keys:
   "disclaimer": string
 }`;
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      system_instruction:
+    const { data } = await generateGeminiJson<Record<string, any>>({
+      systemInstruction:
         "You are an honest Indian agricultural scientist powering HappyFarm Product Intelligence. Never invent certifications, pesticide-free claims, or batch lab results. Respond strictly in valid JSON.",
-      input: [{ type: "text", text: promptText }],
-      store: false,
-      response_format: { type: "text", mime_type: "application/json" },
+      promptText,
+      temperature: 0.2,
     });
-
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      return res.status(502).json({ error: "Product Intelligence AI returned empty response." });
-    }
-    return res.json(JSON.parse(rawText));
+    return res.json(data);
   } catch (err: any) {
-    console.error("[product-intelligence] Error:", err?.message || err);
-    return res.status(500).json({ error: err?.message || "Failed to generate product intelligence." });
+    const mapped = mapGeminiError(err);
+    console.error(`[product-intelligence] ${mapped.code}:`, mapped.message);
+    return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
 
 // ---- AgroTwin Digital Twin Farm Land Analysis ----
 app.post("/api/analyze-farm", async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(503).json({ error: "Gemini API key is not configured on the server." });
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        code: "MISSING_API_KEY",
+        error:
+          "GEMINI_API_KEY is not configured on the server. Add your Gemini API key to the root .env file and restart the server.",
+      });
     }
 
-    const { imageBase64, soilInputs, farmerName, location } = req.body ?? {};
+    const { imageBase64, mimeType, soilInputs, farmerName, location } = req.body ?? {};
+    const image =
+      typeof imageBase64 === "string" && imageBase64.trim().length > 0
+        ? parseInlineImageInput(imageBase64, typeof mimeType === "string" ? mimeType : "image/jpeg")
+        : null;
+
     const safeFarmer = typeof farmerName === "string" ? farmerName.trim().slice(0, 80) : "Farmer";
     const safeLocation = typeof location === "string" ? location.trim().slice(0, 120) : "India";
     const soil = soilInputs && typeof soilInputs === "object" ? soilInputs : {};
@@ -347,32 +354,29 @@ Soil inputs:
 - N-P-K: ${String(soil.nitrogen || "-")}-${String(soil.phosphorus || "-")}-${String(soil.potassium || "-")}
 - Acreage: ${String(soil.acreage || "Not specified").slice(0, 16)} acres
 
-Return JSON with overallHealthScore (30-100), bestZoneHeadline, verdictSummary, soilAssessment, irrigationPriority, zones (9 items for 3x3 grid Plot A..Plot I), and cropPredictions (top 3 crops).`;
+Return a single JSON object with EXACT keys:
+{
+  "overallHealthScore": integer (30-100),
+  "bestZoneHeadline": "e.g., Plot A — High Fertility & Optimal Moisture (92/100)",
+  "verdictSummary": "Clear explanation of which farm zone is healthiest and which need irrigation/nutrients",
+  "soilAssessment": "Concise soil insight",
+  "irrigationPriority": "Actionable irrigation plan",
+  "zones": [9 items for 3x3 grid Plot A..Plot I, each: { "zoneId": "plot-A", "name": "Plot A — North-West", "row": 0..2, "col": 0..2, "healthScore": 30..100, "moistureScore": 30..100, "fertilityScore": 30..100, "status": "optimal"|"moderate"|"needs_water", "note": string }],
+  "cropPredictions": [3 most profitable & climate-suitable crops, each: { "cropName": string, "category": string, "suitabilityScore": 50..99, "expectedYieldPerAcre": string, "estimatedProfitPerAcreInr": integer, "irrigationSchedule": string, "fertilizerAdvice": string, "reason": string }]
+}`;
 
-    const inputParts: any[] = [];
-    if (typeof imageBase64 === "string" && imageBase64.length > 100) {
-      const { data, mime } = sanitizeImagePayload(imageBase64, "image/jpeg");
-      inputParts.push({ type: "image", mime_type: mime, data });
-    }
-    inputParts.push({ type: "text", text: promptText });
-
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      system_instruction:
-        "You are an expert Indian precision-agronomy AI powering AgroTwin 3D Digital Twin. Respond strictly with valid JSON.",
-      input: inputParts,
-      store: false,
-      response_format: { type: "text", mime_type: "application/json" },
+    const { data, modelUsed } = await generateGeminiJson<Record<string, any>>({
+      systemInstruction:
+        "You are an expert Indian precision-agronomy AI powering AgroTwin 3D Digital Twin. Analyze uploaded farm imagery and soil metrics accurately. Respond strictly with valid JSON.",
+      promptText,
+      image,
+      temperature: 0.25,
     });
-
-    const rawText = interaction.output_text?.trim();
-    if (!rawText) {
-      return res.status(502).json({ error: "AgroTwin AI returned an empty response." });
-    }
-    return res.json(JSON.parse(rawText));
+    return res.json({ ...data, model_used: modelUsed });
   } catch (err: any) {
-    console.error("[analyze-farm] Error:", err?.message || err);
-    return res.status(500).json({ error: err?.message || "Failed to analyze farm plot." });
+    const mapped = mapGeminiError(err);
+    console.error(`[analyze-farm] ${mapped.code}:`, mapped.message);
+    return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
 

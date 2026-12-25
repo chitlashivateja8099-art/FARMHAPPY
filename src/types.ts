@@ -37,14 +37,20 @@ export interface ProduceEvaluationResult {
   crop_name: string;
   category: ProduceCategory;
   health_score: number;
+  quality_score?: number;
   quality_grade: QualityGrade;
   edibility_status: EdibilityStatus;
   is_sellable: boolean;
+  visible_defects?: string[];
+  freshness_assessment?: string;
+  cleanliness?: string;
   inspection_points: string[];
+  detailed_inspection_report?: string;
   estimated_price_min_inr: number;
   estimated_price_max_inr: number;
   estimated_price_suggested_inr: number;
   shelf_life_note: string;
+  model_used?: string;
 }
 
 export interface ProductIntelligence {

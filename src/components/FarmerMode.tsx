@@ -1286,10 +1286,45 @@ export function FarmerMode({
                   <p className="text-xs font-semibold mt-0.5">{evaluation.quality_grade}</p>
                 </div>
                 <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/20 text-[#1B5E20]">
-                  <p className="text-[11px]">Edibility</p>
+                  <p className="text-[11px]">Edibility / Status</p>
                   <p className="text-xs font-semibold mt-0.5">{evaluation.edibility_status}</p>
                 </div>
               </div>
+
+              {(evaluation.freshness_assessment || evaluation.cleanliness || evaluation.visible_defects) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  {evaluation.freshness_assessment && (
+                    <div className="p-3 rounded-xl bg-[#F7F9F4] border border-[#E5E0D5]">
+                      <p className="font-semibold text-[#1B5E20] mb-0.5">Freshness Assessment</p>
+                      <p className="text-[#2D4432]">{evaluation.freshness_assessment}</p>
+                    </div>
+                  )}
+                  {evaluation.cleanliness && (
+                    <div className="p-3 rounded-xl bg-[#F7F9F4] border border-[#E5E0D5]">
+                      <p className="font-semibold text-[#1B5E20] mb-0.5">Cleanliness</p>
+                      <p className="text-[#2D4432]">{evaluation.cleanliness}</p>
+                    </div>
+                  )}
+                  {evaluation.visible_defects && evaluation.visible_defects.length > 0 && (
+                    <div className="sm:col-span-2 p-3 rounded-xl bg-[#FEF3C7]/45 border border-[#D97706]/25">
+                      <p className="font-semibold text-[#92400E] mb-0.5">Visible Defects</p>
+                      <p className="text-[#451A03]">{evaluation.visible_defects.join(" · ")}</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {evaluation.detailed_inspection_report && (
+                <div className="p-3.5 rounded-xl bg-[#EBF5EC]/60 border border-[#1B5E20]/20 text-xs text-[#17261A] space-y-1">
+                  <p className="font-bold text-[#1B5E20] flex items-center justify-between">
+                    <span>Detailed Inspection Report</span>
+                    {evaluation.model_used && (
+                      <span className="text-[10px] font-medium text-[#506154]">{evaluation.model_used}</span>
+                    )}
+                  </p>
+                  <p className="leading-relaxed text-[#2D4432]">{evaluation.detailed_inspection_report}</p>
+                </div>
+              )}
 
               <ul className="space-y-1.5 text-sm text-[#2D4432]">
                 {evaluation.inspection_points.map((pt, i) => (
