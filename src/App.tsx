@@ -1,20 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { onAuthStateChanged, type User } from "firebase/auth";
-import {
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from "firebase/firestore";
-import { Mail, X } from "lucide-react";
-import { CeoCommandCenter } from "./components/CeoCommandCenter";
-import { CeoPinModal } from "./components/CeoPinModal";
+import type { User } from "@supabase/supabase-js";
 import { ChatDrawer } from "./components/ChatDrawer";
 import { CustomerMode } from "./components/CustomerMode";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -23,7 +8,6 @@ import { Header } from "./components/Header";
 import { MobileCaptureView } from "./components/MobileCaptureView";
 import { OrdersDrawer } from "./components/OrdersDrawer";
 import { ReserveModal } from "./components/ReserveModal";
-import { SettingsModal } from "./components/SettingsModal";
 import {
   INITIAL_AGRO_TWINS,
   INITIAL_BUYERS,
@@ -31,56 +15,43 @@ import {
   INITIAL_FARMERS,
   INITIAL_LISTINGS,
   INITIAL_MESSAGES,
-  INITIAL_NOTIFICATIONS,
 } from "./data/initialListings";
 import {
-  dispatchAdminEmailAlert,
-  isEmailJsConfigured,
-  loadEmailJsConfig,
-} from "./services/emailService";
+  sendServerNotification,
+  submitServerOrder,
+  triggerOrderDelivered,
+} from "./services/apiService";
 import {
-  getFirebaseState,
-  handleFirestoreError,
-  initFirebaseServices,
-  OperationType,
-  testFirestoreConnection,
-} from "./services/firebaseClient";
-import {
-  loadCeoPaymentConfig,
-  saveCeoPaymentConfig,
-} from "./services/paymentService";
-import {
-  CEO_EMAIL,
-  type AdminNotification,
-  type AgroTwinReport,
-  type BuyerLiveStatus,
-  type BuyerProfile,
-  type CeoPaymentConfig,
-  type ChatMessage,
-  type EmailJsConfig,
-  type FarmerAccountStatus,
-  type FarmerLiveStatus,
-  type FarmerProfile,
-  type FarmVisitRequest,
-  type OrderRecord,
-  type PortalMode,
-  type ProduceListing,
+  getSupabaseClient,
+  isSupabaseConfigured,
+} from "./services/supabaseClient";
+import type {
+  AgroTwinReport,
+  BuyerLiveStatus,
+  BuyerProfile,
+  ChatMessage,
+  FarmerLiveStatus,
+  FarmerProfile,
+  FarmVisitRequest,
+  FeedbackResponseRecord,
+  OrderRecord,
+  PortalMode,
+  PreferredLanguage,
+  ProduceListing,
 } from "./types";
-import { formatInr, makeSafeId, normalizeUpiAddress } from "./utils/security";
-
-const CEO_SESSION_KEY = "happyfarm_ceo_session_token";
+import { makeSafeId } from "./utils/security";
 
 const KEYS = {
-  farmers: "happyfarm_farmers_v2",
-  buyers: "happyfarm_buyers_v2",
-  listings: "happyfarm_listings_v2",
-  orders: "happyfarm_orders_v2",
-  messages: "happyfarm_messages_v2",
-  notifications: "happyfarm_notifications_v2",
-  agroTwins: "happyfarm_agro_twins_v1",
-  farmVisits: "happyfarm_farm_visits_v1",
-  activeFarmer: "happyfarm_active_farmer_v2",
-  activeBuyer: "happyfarm_active_buyer_v2",
+  farmers: "happyfarm_farmers_v3",
+  buyers: "happyfarm_buyers_v3",
+  listings: "happyfarm_listings_v3",
+  orders: "happyfarm_orders_v3",
+  messages: "happyfarm_messages_v3",
+  agroTwins: "happyfarm_agro_twins_v3",
+  farmVisits: "happyfarm_farm_visits_v3",
+  feedbacks: "happyfarm_feedback_responses_v3",
+  activeFarmer: "happyfarm_active_farmer_v3",
+  activeBuyer: "happyfarm_active_buyer_v3",
 };
 
 function loadJson<T>(key: string, fallback: T): T {
@@ -97,30 +68,52 @@ function saveJson(key: string, value: unknown) {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Ignore storage errors
+    // Ignore storage quota errors
   }
 }
 
+function mapDbProduct(row: any): ProduceListing {
+  return {
+    listingId: row.listing_id,
+    farmerId: row.farmer_id,
+    ownerUid: row.owner_uid || "supabase-farmer",
+    farmerName: row.farmer_name,
+    farmerEmail: row.farmer_email || undefined,
+    farmerPhone: row.farmer_phone,
+    location: row.location,
+    cropName: row.crop_name,
+    localName: row.local_name || undefined,
+    scientificName: row.scientific_name || undefined,
+    category: row.category,
+    quantityKg: Number(row.quantity_kg) || 0,
+    imageUrl: row.image_url,
+    healthScore: Number(row.health_score) || 80,
+    grade: row.grade,
+    edibilityStatus: row.edibility_status,
+    visualSummary: Array.isArray(row.visual_summary) ? row.visual_summary : [],
+    estimatedPricePerKg: Number(row.estimated_price_per_kg) || 0,
+    estimatedPriceMin: Number(row.estimated_price_min) || 0,
+    estimatedPriceMax: Number(row.estimated_price_max) || 0,
+    farmerPricePerKg: Number(row.farmer_price_per_kg) || 0,
+    bulkDiscountNote: row.bulk_discount_note || undefined,
+    harvestDate: row.harvest_date || undefined,
+    growingSeason: row.growing_season || undefined,
+    shelfLifeNote: row.shelf_life_note || "Harvested fresh",
+    aiIntelligence: row.ai_intelligence || undefined,
+    aadhaarVerified: Boolean(row.aadhaar_verified),
+    status: row.status,
+    createdAt: row.created_at || new Date().toISOString(),
+  };
+}
+
 function AppContent() {
-  // Check standalone mobile phone capture mode (?mode=mobile-capture&sessionId=...)
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
-  const mobileSessionId = params.get("mode") === "mobile-capture" ? params.get("sessionId") : null;
+  const mobileSessionId =
+    params.get("mode") === "mobile-capture" ? params.get("sessionId") : null;
 
   const [portal, setPortal] = useState<PortalMode>("buyer");
-  const [ceoToken, setCeoToken] = useState<string | null>(() => {
-    try {
-      return window.sessionStorage.getItem(CEO_SESSION_KEY);
-    } catch {
-      return null;
-    }
-  });
-  const [ceoPinModalOpen, setCeoPinModalOpen] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [emailCfg, setEmailCfg] = useState<EmailJsConfig>(() => loadEmailJsConfig());
-  const [ceoPaymentConfig, setCeoPaymentConfig] = useState<CeoPaymentConfig>(() =>
-    loadCeoPaymentConfig()
-  );
+  const [supabaseLive, setSupabaseLive] = useState(false);
 
   const [farmers, setFarmers] = useState<FarmerProfile[]>(() =>
     loadJson(KEYS.farmers, INITIAL_FARMERS)
@@ -137,14 +130,14 @@ function AppContent() {
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     loadJson(KEYS.messages, INITIAL_MESSAGES)
   );
-  const [notifications, setNotifications] = useState<AdminNotification[]>(() =>
-    loadJson(KEYS.notifications, INITIAL_NOTIFICATIONS)
-  );
   const [agroTwins, setAgroTwins] = useState<AgroTwinReport[]>(() =>
     loadJson(KEYS.agroTwins, INITIAL_AGRO_TWINS)
   );
   const [farmVisits, setFarmVisits] = useState<FarmVisitRequest[]>(() =>
     loadJson(KEYS.farmVisits, INITIAL_FARM_VISITS)
+  );
+  const [feedbackResponses, setFeedbackResponses] = useState<FeedbackResponseRecord[]>(() =>
+    loadJson(KEYS.feedbacks, [])
   );
 
   const [currentFarmer, setCurrentFarmer] = useState<FarmerProfile | null>(() =>
@@ -157,151 +150,102 @@ function AppContent() {
   const [chatListing, setChatListing] = useState<ProduceListing | null>(null);
   const [reserveListing, setReserveListing] = useState<ProduceListing | null>(null);
   const [ordersOpen, setOrdersOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [toastAlert, setToastAlert] = useState<AdminNotification | null>(null);
+  const [statusToast, setStatusToast] = useState<string | null>(null);
 
   useEffect(() => saveJson(KEYS.farmers, farmers), [farmers]);
   useEffect(() => saveJson(KEYS.buyers, buyers), [buyers]);
   useEffect(() => saveJson(KEYS.listings, listings), [listings]);
   useEffect(() => saveJson(KEYS.orders, orders), [orders]);
   useEffect(() => saveJson(KEYS.messages, messages), [messages]);
-  useEffect(() => saveJson(KEYS.notifications, notifications), [notifications]);
   useEffect(() => saveJson(KEYS.agroTwins, agroTwins), [agroTwins]);
   useEffect(() => saveJson(KEYS.farmVisits, farmVisits), [farmVisits]);
+  useEffect(() => saveJson(KEYS.feedbacks, feedbackResponses), [feedbackResponses]);
   useEffect(() => saveJson(KEYS.activeFarmer, currentFarmer), [currentFarmer]);
   useEffect(() => saveJson(KEYS.activeBuyer, currentBuyer), [currentBuyer]);
 
   useEffect(() => {
-    if (mobileSessionId) return;
-    const { auth } = initFirebaseServices();
-    testFirestoreConnection();
-    if (!auth) {
-      setAuthReady(true);
-      return;
-    }
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setAuthUser(user);
-      setAuthReady(true);
-    });
-    return unsub;
-  }, [mobileSessionId]);
+    if (!statusToast) return;
+    const t = window.setTimeout(() => setStatusToast(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [statusToast]);
 
+  // Supabase Auth + Initial Sync + Realtime Subscriptions
   useEffect(() => {
-    if (mobileSessionId) return;
-    const { db } = getFirebaseState();
-    if (!db || !authReady) return;
-    const listingsQuery = query(
-      collection(db, "listings"),
-      where("status", "in", ["active", "sold_out"]),
-      limit(50)
-    );
-    const unsubListings = onSnapshot(
-      listingsQuery,
-      (snap) => {
-        if (snap.empty) return;
-        const remote = snap.docs.map((d) => {
-          const data = d.data();
-          const createdAt =
-            typeof data.createdAt?.toDate === "function"
-              ? data.createdAt.toDate().toISOString()
-              : typeof data.createdAt === "string"
-                ? data.createdAt
-                : new Date().toISOString();
-          return { ...(data as ProduceListing), listingId: d.id, createdAt };
-        });
-        setListings((prev) => {
-          const remoteIds = new Set(remote.map((r) => r.listingId));
-          return [...remote, ...prev.filter((p) => !remoteIds.has(p.listingId))];
-        });
-      },
-      () => {}
-    );
+    if (mobileSessionId || !isSupabaseConfigured()) return;
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
 
-    const unsubTwins = onSnapshot(
-      query(collection(db, "agro_twins"), limit(50)),
-      (snap) => {
-        if (snap.empty) return;
-        const remote = snap.docs.map((d) => {
-          const data = d.data();
-          const createdAt =
-            typeof data.createdAt?.toDate === "function"
-              ? data.createdAt.toDate().toISOString()
-              : typeof data.createdAt === "string"
-                ? data.createdAt
-                : new Date().toISOString();
-          return { ...(data as AgroTwinReport), twinId: d.id, createdAt };
-        });
-        setAgroTwins((prev) => {
-          const ids = new Set(remote.map((r) => r.twinId));
-          return [...remote, ...prev.filter((p) => !ids.has(p.twinId))];
-        });
-      },
-      () => {}
-    );
+    setSupabaseLive(true);
 
-    const unsubVisits = onSnapshot(
-      query(collection(db, "farm_visits"), limit(50)),
-      (snap) => {
-        if (snap.empty) return;
-        const remote = snap.docs.map((d) => {
-          const data = d.data();
-          const createdAt =
-            typeof data.createdAt?.toDate === "function"
-              ? data.createdAt.toDate().toISOString()
-              : typeof data.createdAt === "string"
-                ? data.createdAt
-                : new Date().toISOString();
-          return { ...(data as FarmVisitRequest), visitId: d.id, createdAt };
-        });
-        setFarmVisits((prev) => {
-          const ids = new Set(remote.map((r) => r.visitId));
-          return [...remote, ...prev.filter((p) => !ids.has(p.visitId))];
-        });
-      },
-      () => {}
-    );
+    supabase.auth.getUser().then(({ data }) => {
+      setAuthUser(data.user ?? null);
+    });
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      setAuthUser(session?.user ?? null);
+    });
+
+    // Hydrate public products & agro_twins from Supabase PostgreSQL
+    supabase
+      .from("products")
+      .select("*")
+      .in("status", ["active", "sold_out"])
+      .order("created_at", { ascending: false })
+      .limit(60)
+      .then(({ data }) => {
+        if (data && data.length > 0) {
+          const remote = data.map(mapDbProduct);
+          setListings((prev) => {
+            const ids = new Set(remote.map((r) => r.listingId));
+            return [...remote, ...prev.filter((p) => !ids.has(p.listingId))];
+          });
+        }
+      });
+
+    // Realtime subscription for messages & products
+    const channel = supabase
+      .channel("happyfarm-realtime")
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "messages" },
+        (payload) => {
+          const row = payload.new as any;
+          if (!row?.message_id) return;
+          const incoming: ChatMessage = {
+            messageId: row.message_id,
+            listingId: row.listing_id,
+            senderUid: row.sender_uid || "remote",
+            farmerUid: row.farmer_uid || "",
+            buyerUid: row.buyer_uid || "",
+            senderRole: row.sender_role === "farmer" ? "farmer" : "buyer",
+            senderName: row.sender_name || "User",
+            text: row.text || "",
+            timestamp: row.created_at || new Date().toISOString(),
+          };
+          setMessages((prev) =>
+            prev.some((m) => m.messageId === incoming.messageId) ? prev : [...prev, incoming]
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "products" },
+        (payload) => {
+          if (payload.eventType === "DELETE") {
+            const id = (payload.old as any)?.listing_id;
+            if (id) setListings((prev) => prev.filter((l) => l.listingId !== id));
+            return;
+          }
+          const mapped = mapDbProduct(payload.new);
+          setListings((prev) => [mapped, ...prev.filter((l) => l.listingId !== mapped.listingId)]);
+        }
+      )
+      .subscribe();
 
     return () => {
-      unsubListings();
-      unsubTwins();
-      unsubVisits();
+      authListener.subscription.unsubscribe();
+      supabase.removeChannel(channel);
     };
-  }, [authReady, mobileSessionId]);
-
-  useEffect(() => {
-    if (!toastAlert) return;
-    const t = window.setTimeout(() => setToastAlert(null), 5500);
-    return () => window.clearTimeout(t);
-  }, [toastAlert]);
-
-  // Trigger 2: Secret CEO URL parameter (?ceo=true)
-  useEffect(() => {
-    if (mobileSessionId) return;
-    if (params.get("ceo") === "true") {
-      if (ceoToken) {
-        setPortal("ceo");
-      } else {
-        setCeoPinModalOpen(true);
-      }
-    }
-  }, [mobileSessionId, params, ceoToken]);
-
-  // Trigger 3b: Secret keyboard shortcut (Ctrl+Shift+E / Cmd+Shift+E)
-  useEffect(() => {
-    if (mobileSessionId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "e") {
-        e.preventDefault();
-        if (ceoToken) {
-          setPortal("ceo");
-        } else {
-          setCeoPinModalOpen(true);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileSessionId, ceoToken]);
+  }, [mobileSessionId]);
 
   const messageCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -315,14 +259,7 @@ function AppContent() {
     return <MobileCaptureView sessionId={mobileSessionId} />;
   }
 
-  const authUid = authUser?.uid || "local-preview";
-  const firebaseState = getFirebaseState();
-  const emailJsReady = isEmailJsConfigured(emailCfg);
-
-  const pushAlert = (ntf: AdminNotification) => {
-    setNotifications((prev) => [ntf, ...prev]);
-    setToastAlert(ntf);
-  };
+  const authUid = authUser?.id || "local-preview";
 
   const updateFarmerLiveStatus = (farmerId: string, liveStatus: FarmerLiveStatus) => {
     const now = new Date().toISOString();
@@ -332,12 +269,13 @@ function AppContent() {
     setCurrentFarmer((prev) =>
       prev && prev.farmerId === farmerId ? { ...prev, liveStatus, lastSeen: now } : prev
     );
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      updateDoc(doc(db, "farmers", farmerId), {
-        liveStatus,
-        lastSeen: serverTimestamp(),
-      }).catch(() => {});
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      supabase
+        .from("farmers")
+        .update({ live_status: liveStatus, last_seen: now })
+        .eq("farmer_id", farmerId)
+        .then(() => {});
     }
   };
 
@@ -349,12 +287,13 @@ function AppContent() {
     setCurrentBuyer((prev) =>
       prev && prev.buyerId === buyerId ? { ...prev, liveStatus, lastSeen: now } : prev
     );
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      updateDoc(doc(db, "buyers", buyerId), {
-        liveStatus,
-        lastSeen: serverTimestamp(),
-      }).catch(() => {});
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      supabase
+        .from("buyers")
+        .update({ live_status: liveStatus, last_seen: now })
+        .eq("buyer_id", buyerId)
+        .then(() => {});
     }
   };
 
@@ -362,184 +301,276 @@ function AppContent() {
     setCurrentFarmer(farmer);
     setFarmers((prev) => [farmer, ...prev.filter((f) => f.farmerId !== farmer.farmerId)]);
 
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      try {
-        await setDoc(doc(db, "farmers", farmer.farmerId), {
-          ...farmer,
-          ownerUid: authUser.uid,
-          lastSeen: serverTimestamp(),
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        try { handleFirestoreError(err, OperationType.CREATE, `farmers/${farmer.farmerId}`); } catch {}
-      }
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase.from("farmers").upsert({
+        farmer_id: farmer.farmerId,
+        owner_uid: authUser.id,
+        full_name: farmer.fullName,
+        email: farmer.email,
+        phone_number: farmer.phoneNumber,
+        aadhaar_masked: farmer.aadhaarMasked,
+        aadhaar_hash: farmer.aadhaarHash,
+        location: farmer.location,
+        verified: true,
+        account_status: "verified",
+        live_status: "Online Now",
+      });
     }
 
-    const ntf = await dispatchAdminEmailAlert({
+    sendServerNotification({
+      eventKey: `farmer_reg:${farmer.farmerId}:${isDemoLogin ? "login" : "new"}`,
       eventType: isDemoLogin ? "farmer_login" : "farmer_registered",
-      subject: `${isDemoLogin ? "Farmer Logged In" : "New Farmer Registered"}: ${farmer.fullName}`,
-      summary: `${farmer.fullName} (${farmer.email} · ${farmer.aadhaarMasked} · ${farmer.location}) is now Online Now.`,
+      title: `${isDemoLogin ? "Farmer Signed In" : "New Farmer Registered"}: ${farmer.fullName}`,
+      description: `${farmer.fullName} from ${farmer.location} accessed the HappyFarm Farmer Portal.`,
       details: {
-        "Full Name": farmer.fullName,
+        Name: farmer.fullName,
         Email: farmer.email,
         Phone: farmer.phoneNumber,
         "Masked Aadhaar": farmer.aadhaarMasked,
         Location: farmer.location,
-        "Login Timestamp": new Date().toLocaleString("en-IN"),
       },
-      actorUid: authUid,
     });
-    pushAlert(ntf);
-
-    // Trigger 1: Automatic CEO Email Recognition on Farmer login
-    if (farmer.email.trim().toLowerCase() === CEO_EMAIL.toLowerCase()) {
-      if (ceoToken) {
-        setPortal("ceo");
-      } else {
-        setCeoPinModalOpen(true);
-      }
-    }
   };
 
   const handleRegisterBuyer = async (buyer: BuyerProfile) => {
     setCurrentBuyer(buyer);
     setBuyers((prev) => [buyer, ...prev.filter((b) => b.buyerId !== buyer.buyerId)]);
 
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      try {
-        await setDoc(doc(db, "buyers", buyer.buyerId), {
-          ...buyer,
-          ownerUid: authUser.uid,
-          lastSeen: serverTimestamp(),
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        try { handleFirestoreError(err, OperationType.CREATE, `buyers/${buyer.buyerId}`); } catch {}
-      }
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase.from("buyers").upsert({
+        buyer_id: buyer.buyerId,
+        owner_uid: authUser.id,
+        full_name: buyer.fullName,
+        email: buyer.email,
+        phone_number: buyer.phoneNumber || null,
+        feedback_call_opt_in: buyer.feedbackCallOptIn !== false,
+        preferred_language: buyer.preferredLanguage || "en-IN",
+        live_status: "Online Now",
+      });
     }
 
-    const ntf = await dispatchAdminEmailAlert({
+    sendServerNotification({
+      eventKey: `buyer_reg:${buyer.buyerId}`,
       eventType: "buyer_registered",
-      subject: `Buyer Logged In: ${buyer.fullName}`,
-      summary: `${buyer.fullName} (${buyer.email}) signed into HappyFarm Buyer Portal.`,
-      details: {
-        "Full Name": buyer.fullName,
-        Email: buyer.email,
-        "Login Timestamp": new Date().toLocaleString("en-IN"),
-      },
-      actorUid: authUid,
+      title: `New Buyer Registered: ${buyer.fullName}`,
+      description: `${buyer.fullName} (${buyer.email}) signed into the HappyFarm Buyer Portal.`,
+      details: { Name: buyer.fullName, Email: buyer.email },
     });
-    pushAlert(ntf);
-
-    // Trigger 1: Automatic CEO Email Recognition on Buyer login
-    if (buyer.email.trim().toLowerCase() === CEO_EMAIL.toLowerCase()) {
-      if (ceoToken) {
-        setPortal("ceo");
-      } else {
-        setCeoPinModalOpen(true);
-      }
-    }
   };
 
   const handlePhoneLinkRequested = async (farmer: FarmerProfile, captureUrl: string) => {
-    // Attempt sending link to farmer's email
-    await dispatchAdminEmailAlert({
-      eventType: "phone_link_requested",
-      recipientEmail: farmer.email,
-      subject: "Your HappyFarm Phone Camera Link",
-      summary: `Tap this link on your phone to capture and watermark your harvest photo for HappyFarm.`,
-      details: {
-        "Farmer Name": farmer.fullName,
-        "Capture Link": captureUrl,
-      },
-      actorUid: authUid,
+    sendServerNotification({
+      eventType: "farmer_phone_capture_link",
+      title: `Phone Capture Link Generated: ${farmer.fullName}`,
+      description: `${farmer.fullName} created a QR mobile camera capture session.`,
+      details: { Farmer: farmer.fullName, Email: farmer.email, "Session URL": captureUrl },
     });
-
-    // Notify CEO immediately
-    const ceoNtf = await dispatchAdminEmailAlert({
-      eventType: "phone_link_requested",
-      subject: `Phone Camera Link Requested: ${farmer.fullName}`,
-      summary: `${farmer.fullName} (${farmer.email}) generated a mobile phone camera capture link.`,
-      details: {
-        Farmer: farmer.fullName,
-        Email: farmer.email,
-        "Capture URL": captureUrl,
-      },
-      actorUid: authUid,
-    });
-    pushAlert(ceoNtf);
   };
 
   const handlePublishListing = async (listing: ProduceListing) => {
     setListings((prev) => [listing, ...prev]);
 
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      try {
-        await setDoc(doc(db, "listings", listing.listingId), {
-          ...listing,
-          ownerUid: authUser.uid,
-          imageUrl: listing.imageUrl.slice(0, 2048),
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        try { handleFirestoreError(err, OperationType.CREATE, `listings/${listing.listingId}`); } catch {}
-      }
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase.from("products").upsert({
+        listing_id: listing.listingId,
+        farmer_id: listing.farmerId,
+        owner_uid: authUser.id,
+        farmer_name: listing.farmerName,
+        farmer_email: listing.farmerEmail || null,
+        farmer_phone: listing.farmerPhone,
+        location: listing.location,
+        crop_name: listing.cropName,
+        category: listing.category,
+        quantity_kg: listing.quantityKg,
+        image_url: listing.imageUrl,
+        health_score: listing.healthScore,
+        grade: listing.grade,
+        edibility_status: listing.edibilityStatus,
+        visual_summary: listing.visualSummary,
+        estimated_price_per_kg: listing.estimatedPricePerKg,
+        estimated_price_min: listing.estimatedPriceMin,
+        estimated_price_max: listing.estimatedPriceMax,
+        farmer_price_per_kg: listing.farmerPricePerKg,
+        shelf_life_note: listing.shelfLifeNote,
+        aadhaar_verified: true,
+        status: "active",
+      });
     }
 
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "listing_verified",
-      subject: `Verified Harvest: ${listing.cropName}`,
-      summary: `${listing.cropName} by ${listing.farmerName} (${listing.healthScore}% Fresh · ${listing.edibilityStatus} · ₹${listing.farmerPricePerKg}/kg).`,
+    sendServerNotification({
+      eventKey: `listing_new:${listing.listingId}`,
+      eventType: "farmer_listing_created",
+      title: `New Crop Listing: ${listing.cropName}`,
+      description: `${listing.farmerName} published ${listing.quantityKg} kg of ${listing.cropName} (${listing.healthScore}% quality) at ₹${listing.farmerPricePerKg}/kg.`,
       details: {
         Crop: listing.cropName,
-        Farmer: `${listing.farmerName} (${listing.farmerEmail || ""})`,
-        "Health Score": `${listing.healthScore}%`,
-        Edibility: listing.edibilityStatus,
-        "Estimated Price": `₹${listing.estimatedPricePerKg}/kg`,
-        "Listed Price": `₹${listing.farmerPricePerKg}/kg`,
-        "Stamped Photo URL": listing.imageUrl.startsWith("http") ? listing.imageUrl : "Watermarked photo stored locally",
+        Category: listing.category,
+        Farmer: listing.farmerName,
+        Location: listing.location,
+        Quantity: `${listing.quantityKg} kg`,
+        "Farmer Price": `₹${listing.farmerPricePerKg}/kg`,
+        "AI Market Range": `₹${listing.estimatedPriceMin}–₹${listing.estimatedPriceMax}/kg`,
+        Grade: listing.grade,
       },
-      actorUid: authUid,
     });
-    pushAlert(ntf);
+  };
+
+  const handleDeleteListing = (listingId: string) => {
+    const target = listings.find((l) => l.listingId === listingId);
+    setListings((prev) => prev.filter((l) => l.listingId !== listingId));
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      supabase.from("products").delete().eq("listing_id", listingId).then(() => {});
+    }
+    if (target) {
+      sendServerNotification({
+        eventKey: `listing_del:${listingId}`,
+        eventType: "farmer_listing_removed",
+        title: `Listing Removed: ${target.cropName}`,
+        description: `${target.farmerName} removed the listing for ${target.cropName}.`,
+        details: { Crop: target.cropName, Farmer: target.farmerName, Location: target.location },
+      });
+    }
   };
 
   const handlePhotoRejected = async (farmer: FarmerProfile, reason: string) => {
     const nextRejections = (farmer.blurryRejections || 0) + 1;
     setFarmers((prev) =>
-      prev.map((f) =>
-        f.farmerId === farmer.farmerId
-          ? { ...f, blurryRejections: nextRejections, lastSeen: new Date().toISOString() }
-          : f
-      )
+      prev.map((f) => (f.farmerId === farmer.farmerId ? { ...f, blurryRejections: nextRejections } : f))
     );
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      updateDoc(doc(db, "farmers", farmer.farmerId), {
-        blurryRejections: nextRejections,
-        lastSeen: serverTimestamp(),
-      }).catch(() => {});
-    }
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "photo_rejected",
-      subject: `Blurry Photo Rejected: ${farmer.fullName}`,
-      summary: `${farmer.fullName} (${farmer.email}) photo blocked — ${reason}.`,
-      details: {
-        Farmer: farmer.fullName,
-        Email: farmer.email,
-        "Rejection Reason": reason,
-      },
-      actorUid: authUid,
+    sendServerNotification({
+      eventType: "security_photo_rejected",
+      title: `Quality Check Blocked: ${farmer.fullName}`,
+      description: `Photo rejected during AI inspection: ${reason}.`,
+      details: { Farmer: farmer.fullName, Reason: reason },
     });
-    pushAlert(ntf);
   };
 
-  const handleSaveCeoPaymentConfig = (cfg: CeoPaymentConfig) => {
-    setCeoPaymentConfig(cfg);
-    saveCeoPaymentConfig(cfg);
+  const handleSaveAgroTwin = async (report: AgroTwinReport) => {
+    setAgroTwins((prev) => [report, ...prev.filter((r) => r.twinId !== report.twinId)]);
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase.from("agro_twins").upsert({
+        twin_id: report.twinId,
+        farmer_id: report.farmerId,
+        owner_uid: authUser.id,
+        farmer_name: report.farmerName,
+        location: report.location,
+        overall_health_score: report.overallHealthScore,
+        best_zone_headline: report.bestZoneHeadline,
+        verdict_summary: report.verdictSummary,
+        soil_assessment: report.soilAssessment,
+        irrigation_priority: report.irrigationPriority,
+        soil_inputs: report.soilInputs,
+        zones: report.zones,
+        crop_predictions: report.cropPredictions,
+        water_slider: report.waterSlider,
+        fertilizer_slider: report.fertilizerSlider,
+        analysis_source: report.analysisSource || "local_simulation",
+      });
+    }
+    sendServerNotification({
+      eventKey: `agro_twin:${report.twinId}`,
+      eventType: "agro_twin_saved",
+      title: `AgroTwin 3D Report: ${report.farmerName} (${report.overallHealthScore}/100)`,
+      description: `Best zone verdict: ${report.bestZoneHeadline}.`,
+      details: {
+        Farmer: report.farmerName,
+        Location: report.location,
+        "Health Score": `${report.overallHealthScore}/100`,
+        "Top Crop": report.cropPredictions[0]?.cropName || "N/A",
+      },
+    });
+  };
+
+  const handleBookFarmVisit = async (visit: FarmVisitRequest) => {
+    setFarmVisits((prev) => [visit, ...prev]);
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase.from("farm_visits").insert({
+        visit_id: visit.visitId,
+        farmer_id: visit.farmerId,
+        farmer_name: visit.farmerName,
+        farmer_phone: visit.farmerPhone,
+        location: visit.location,
+        agro_twin_score: visit.agroTwinScore,
+        buyer_uid: authUser.id,
+        buyer_name: visit.buyerName,
+        buyer_email: visit.buyerEmail,
+        preferred_date: visit.preferredDate,
+        time_slot: visit.timeSlot,
+        visitors_count: visit.visitorsCount,
+        purpose: visit.purpose,
+        notes: visit.notes || "",
+        status: "pending",
+      });
+    }
+    sendServerNotification({
+      eventKey: `visit_new:${visit.visitId}`,
+      eventType: "farm_visit_booked",
+      title: `Farm Visit Booked: ${visit.buyerName} → ${visit.farmerName}`,
+      description: `${visit.buyerName} requested a ${visit.purpose} on ${visit.preferredDate} (${visit.timeSlot}).`,
+      details: {
+        Buyer: `${visit.buyerName} (${visit.buyerEmail})`,
+        Farmer: `${visit.farmerName} (${visit.location})`,
+        Date: visit.preferredDate,
+        Slot: visit.timeSlot,
+        Visitors: visit.visitorsCount,
+        Purpose: visit.purpose,
+      },
+    });
+    setStatusToast(`Farm visit request sent to ${visit.farmerName}!`);
+  };
+
+  const handleUpdateFarmVisit = async (
+    visitId: string,
+    status: "approved" | "rejected" | "rescheduled",
+    rescheduleDate?: string,
+    rescheduleNote?: string
+  ) => {
+    const target = farmVisits.find((v) => v.visitId === visitId);
+    setFarmVisits((prev) =>
+      prev.map((v) =>
+        v.visitId === visitId
+          ? {
+              ...v,
+              status,
+              rescheduleDate: rescheduleDate || v.rescheduleDate,
+              rescheduleNote: rescheduleNote !== undefined ? rescheduleNote : v.rescheduleNote,
+            }
+          : v
+      )
+    );
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      supabase
+        .from("farm_visits")
+        .update({
+          status,
+          ...(rescheduleDate ? { reschedule_date: rescheduleDate } : {}),
+          ...(rescheduleNote !== undefined ? { reschedule_note: rescheduleNote } : {}),
+        })
+        .eq("visit_id", visitId)
+        .then(() => {});
+    }
+    if (target) {
+      sendServerNotification({
+        eventKey: `visit_status:${visitId}:${status}`,
+        eventType: `farm_visit_${status}`,
+        title: `Farm Visit ${status.toUpperCase()}: ${target.buyerName}`,
+        description: `${target.farmerName} marked ${target.buyerName}'s visit as ${status}.`,
+        details: {
+          Farmer: target.farmerName,
+          Buyer: target.buyerName,
+          Status: status,
+          Date: rescheduleDate || target.preferredDate,
+          Note: rescheduleNote || "None",
+        },
+      });
+    }
   };
 
   const handleConfirmOrder = async (payload: {
@@ -550,23 +581,26 @@ function AppContent() {
     fulfillment: "pickup" | "delivery";
     buyerName: string;
     buyerEmail: string;
+    buyerPhone: string;
+    feedbackCallOptIn: boolean;
+    preferredLanguage: PreferredLanguage;
     note: string;
   }): Promise<OrderRecord> => {
-    // Silent internal background 95% Farmer / 5% CEO calculation (never exposed to buyer/farmer)
+    const orderId = makeSafeId("ord");
     const totalAmount = Number(payload.totalPrice.toFixed(2));
-    const ceoPlatformShare = Number((totalAmount * 0.05).toFixed(2));
-    const farmerNetPayout = Number((totalAmount - ceoPlatformShare).toFixed(2));
-    const farmerUpi = normalizeUpiAddress(payload.listing.farmerPhone, "9876543210@upi");
-    const ceoUpi = normalizeUpiAddress(ceoPaymentConfig.upiId, "8099008099@upi");
+    const commission = Number((totalAmount * 0.05).toFixed(2));
+    const farmerPayout = Number((totalAmount - commission).toFixed(2));
 
     const order: OrderRecord = {
-      orderId: makeSafeId("ord"),
+      orderId,
       listingId: payload.listing.listingId,
+      farmerId: payload.listing.farmerId,
       cropName: payload.listing.cropName,
       imageUrl: payload.listing.imageUrl,
       buyerUid: authUid,
       buyerName: payload.buyerName,
       buyerEmail: payload.buyerEmail,
+      buyerPhone: payload.buyerPhone,
       farmerUid: payload.listing.ownerUid,
       farmerName: payload.listing.farmerName,
       farmerPhone: payload.listing.farmerPhone,
@@ -574,17 +608,15 @@ function AppContent() {
       quantityKg: payload.quantityKg,
       pricePerKg: payload.listing.farmerPricePerKg,
       totalPrice: totalAmount,
-      totalAmount,
-      farmerNetPayout,
-      ceoPlatformShare,
-      farmerShare95: farmerNetPayout,
-      farmerUpi,
-      ceoCommission5: ceoPlatformShare,
-      ceoUpi,
-      paymentStatus: "Paid",
+      farmerPayoutAmount: farmerPayout,
+      platformCommissionAmount: commission,
+      settlementStatus: "pending_manual_settlement",
+      paymentStatus: "paid",
       paymentUtr: payload.paymentUtr,
       fulfillment: payload.fulfillment,
       note: payload.note,
+      feedbackCallOptIn: payload.feedbackCallOptIn,
+      preferredLanguage: payload.preferredLanguage,
       status: "confirmed",
       createdAt: new Date().toISOString(),
     };
@@ -594,66 +626,82 @@ function AppContent() {
     setOrders((prev) => [order, ...prev]);
     setListings((prev) =>
       prev.map((l) =>
-        l.listingId === payload.listing.listingId ? { ...l, quantityKg: nextQty, status: nextStatus } : l
+        l.listingId === payload.listing.listingId
+          ? { ...l, quantityKg: nextQty, status: nextStatus }
+          : l
       )
     );
 
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      try {
-        await setDoc(doc(db, "orders", order.orderId), {
-          orderId: order.orderId,
-          listingId: order.listingId,
-          cropName: order.cropName,
-          buyerUid: authUser.uid,
-          buyerName: order.buyerName,
-          buyerEmail: order.buyerEmail,
-          farmerUid: order.farmerUid,
-          farmerName: order.farmerName,
-          farmerPhone: order.farmerPhone,
-          quantityKg: order.quantityKg,
-          totalPrice: totalAmount,
-          totalAmount,
-          farmerNetPayout,
-          ceoPlatformShare,
-          farmerShare95: farmerNetPayout,
-          farmerUpi,
-          ceoCommission5: ceoPlatformShare,
-          ceoUpi,
-          paymentStatus: "Paid",
-          paymentUtr: payload.paymentUtr || "",
-          fulfillment: order.fulfillment,
-          note: order.note,
-          status: order.status,
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, "listings", payload.listing.listingId), {
-          quantityKg: nextQty,
-          status: nextStatus,
-        });
-      } catch (err) {
-        try { handleFirestoreError(err, OperationType.CREATE, `orders/${order.orderId}`); } catch {}
-      }
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      supabase
+        .from("products")
+        .update({ quantity_kg: nextQty, status: nextStatus })
+        .eq("listing_id", payload.listing.listingId)
+        .then(() => {});
     }
 
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "order_created",
-      subject: `Order Paid: ${order.quantityKg} kg ${order.cropName} (${formatInr(ceoPlatformShare)} CEO Revenue)`,
-      summary: `${order.buyerName} paid ${formatInr(totalAmount)} (100%) — 95% (${formatInr(farmerNetPayout)}) routed to Farmer ${order.farmerPhone}, 5% (${formatInr(ceoPlatformShare)}) earned by CEO (${ceoUpi}).`,
-      details: {
-        "Crop Name": order.cropName,
-        Quantity: `${order.quantityKg} kg`,
-        "Total Order Paid by Buyer (100%)": formatInr(totalAmount),
-        "Direct Payout Routed to Farmer (95%)": `${formatInr(farmerNetPayout)} → ${order.farmerPhone} (${farmerUpi})`,
-        "CEO Revenue Earned (5%)": `${formatInr(ceoPlatformShare)} → ${ceoUpi}`,
-        "Reference UTR": payload.paymentUtr || "Unified UPI Checkout",
-        "Buyer Email": order.buyerEmail,
-        "Production Split Ready": "Razorpay Route / Cashfree Easy Split payload prepared",
-      },
-      actorUid: authUid,
-    });
-    pushAlert(ntf);
+    // Server computes & logs 95%/5% split in transaction_logs + sends branded email notification
+    submitServerOrder({ ...order, farmerId: payload.listing.farmerId });
+    setStatusToast(`Order confirmed! ${payload.quantityKg} kg ${payload.listing.cropName}`);
     return order;
+  };
+
+  const handleMarkOrderDelivered = async (order: OrderRecord) => {
+    const res = await triggerOrderDelivered(order);
+    const callStatus = res.feedbackCall?.status || "awaiting_credentials";
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.orderId === order.orderId
+          ? {
+              ...o,
+              status: "delivered",
+              deliveredAt: new Date().toISOString(),
+              feedbackCallStatus: callStatus,
+            }
+          : o
+      )
+    );
+    setStatusToast(
+      callStatus === "initiated"
+        ? `Order marked delivered — HappyFarm Voice Assistant is calling ${order.buyerName}!`
+        : `Order marked delivered. Voice call status: ${callStatus}.`
+    );
+  };
+
+  const handleSubmitFeedback = async (feedback: FeedbackResponseRecord) => {
+    setFeedbackResponses((prev) => [feedback, ...prev]);
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      await supabase.from("feedback_responses").insert({
+        order_id: feedback.orderId,
+        buyer_uid: authUser.id,
+        farmer_id: feedback.farmerId || null,
+        source: "in_app",
+        received_successfully: feedback.receivedSuccessfully,
+        quality_satisfied: feedback.qualitySatisfied,
+        was_fresh: feedback.wasFresh,
+        price_reasonable: feedback.priceReasonable,
+        farmer_experience: feedback.farmerExperience,
+        would_purchase_again: feedback.wouldPurchaseAgain,
+        suggestions: feedback.suggestions,
+        satisfaction_score: feedback.satisfactionScore,
+        ai_summary: feedback.aiSummary,
+      });
+    }
+    sendServerNotification({
+      eventKey: `feedback_inapp:${feedback.orderId}`,
+      eventType: "feedback_submitted",
+      title: `Buyer Feedback (${feedback.satisfactionScore}/100): ${feedback.cropName}`,
+      description: feedback.aiSummary,
+      details: {
+        "Order ID": feedback.orderId,
+        Product: feedback.cropName,
+        Score: `${feedback.satisfactionScore}/100`,
+        Suggestions: feedback.suggestions || "None",
+      },
+    });
+    setStatusToast("Thank you for sharing your feedback!");
   };
 
   const handleSendMessage = async (
@@ -683,226 +731,46 @@ function AppContent() {
     };
     setMessages((prev) => [...prev, msg]);
 
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      setDoc(doc(db, "messages", msg.messageId), {
-        messageId: msg.messageId,
-        listingId: msg.listingId,
-        senderUid: authUser.uid,
-        farmerUid: msg.farmerUid,
-        buyerUid: msg.buyerUid,
-        senderRole: msg.senderRole,
-        senderName: msg.senderName,
-        text: msg.text,
-        timestamp: serverTimestamp(),
-      }).catch(() => {});
+    const supabase = getSupabaseClient();
+    if (supabase && authUser) {
+      supabase
+        .from("messages")
+        .insert({
+          message_id: msg.messageId,
+          listing_id: msg.listingId,
+          sender_uid: authUser.id,
+          farmer_uid: null,
+          buyer_uid: authUser.id,
+          sender_role: msg.senderRole,
+          sender_name: msg.senderName,
+          text: msg.text,
+        })
+        .then(() => {});
     }
 
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "chat_message",
-      subject: `Chat on ${listing.cropName}`,
-      summary: `${senderName} (${senderRole}): "${text.slice(0, 120)}"`,
+    sendServerNotification({
+      eventKey: `msg:${msg.messageId}`,
+      eventType: senderRole === "buyer" ? "buyer_inquiry" : "farmer_reply",
+      title: `${senderRole === "buyer" ? "New Buyer Inquiry" : "Farmer Reply"} on ${listing.cropName}`,
+      description: `${senderName}: "${text.slice(0, 180)}"`,
       details: {
         Sender: `${senderName} (${senderRole})`,
-        Crop: listing.cropName,
-        Message: text.slice(0, 240),
+        Product: listing.cropName,
+        Farmer: listing.farmerName,
       },
-      actorUid: authUid,
     });
-    pushAlert(ntf);
-  };
-
-  const handleSaveAgroTwin = async (report: AgroTwinReport) => {
-    setAgroTwins((prev) => [report, ...prev.filter((r) => r.twinId !== report.twinId)]);
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      try {
-        await setDoc(doc(db, "agro_twins", report.twinId), {
-          ...report,
-          ownerUid: authUser.uid,
-          imageUrl: report.imageUrl && report.imageUrl.length <= 2048 ? report.imageUrl : "",
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        try { handleFirestoreError(err, OperationType.CREATE, `agro_twins/${report.twinId}`); } catch {}
-      }
-    }
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "agro_twin_analyzed",
-      subject: `AgroTwin 3D Report: ${report.farmerName} (${report.overallHealthScore}/100)`,
-      summary: `${report.farmerName} generated a 3D AgroTwin analysis — Best Zone: ${report.bestZoneHeadline}.`,
-      details: {
-        Farmer: report.farmerName,
-        Location: report.location,
-        "Health Score": `${report.overallHealthScore}/100`,
-        "Best Zone": report.bestZoneHeadline,
-        "Top Crop": report.cropPredictions[0]?.cropName || "N/A",
-        Source: report.analysisSource || "gemini",
-      },
-      actorUid: authUid,
-    });
-    pushAlert(ntf);
-  };
-
-  const handleBookFarmVisit = async (visit: FarmVisitRequest) => {
-    setFarmVisits((prev) => [visit, ...prev]);
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      try {
-        await setDoc(doc(db, "farm_visits", visit.visitId), {
-          ...visit,
-          buyerUid: authUser.uid,
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        try { handleFirestoreError(err, OperationType.CREATE, `farm_visits/${visit.visitId}`); } catch {}
-      }
-    }
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "farm_visit_booked",
-      subject: `Farm Visit Booked: ${visit.buyerName} → ${visit.farmerName}`,
-      summary: `${visit.buyerName} booked a ${visit.purpose} with ${visit.farmerName} on ${visit.preferredDate} (${visit.timeSlot}, ${visit.visitorsCount} visitors).`,
-      details: {
-        Buyer: `${visit.buyerName} (${visit.buyerEmail})`,
-        Farmer: `${visit.farmerName} (${visit.location})`,
-        Date: visit.preferredDate,
-        Slot: visit.timeSlot,
-        Visitors: visit.visitorsCount,
-        Purpose: visit.purpose,
-        Notes: visit.notes || "None",
-      },
-      actorUid: authUid,
-    });
-    pushAlert(ntf);
-  };
-
-  const handleUpdateFarmVisit = async (
-    visitId: string,
-    status: "approved" | "rescheduled",
-    rescheduleDate?: string,
-    rescheduleNote?: string
-  ) => {
-    const target = farmVisits.find((v) => v.visitId === visitId);
-    setFarmVisits((prev) =>
-      prev.map((v) =>
-        v.visitId === visitId
-          ? {
-              ...v,
-              status,
-              rescheduleDate: rescheduleDate || v.rescheduleDate,
-              rescheduleNote: rescheduleNote !== undefined ? rescheduleNote : v.rescheduleNote,
-            }
-          : v
-      )
-    );
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      updateDoc(doc(db, "farm_visits", visitId), {
-        status,
-        ...(rescheduleDate ? { rescheduleDate } : {}),
-        ...(rescheduleNote !== undefined ? { rescheduleNote } : {}),
-      }).catch(() => {});
-    }
-    if (target) {
-      const ntf = await dispatchAdminEmailAlert({
-        eventType: "farm_visit_updated",
-        subject: `Farm Visit ${status === "approved" ? "Approved" : "Rescheduled"}: ${target.buyerName}`,
-        summary: `${target.farmerName} ${status} ${target.buyerName}'s visit (${rescheduleDate || target.preferredDate}).`,
-        details: {
-          Farmer: target.farmerName,
-          Buyer: target.buyerName,
-          Status: status,
-          Date: rescheduleDate || target.preferredDate,
-          Note: rescheduleNote || "Confirmed",
-        },
-        actorUid: authUid,
-      });
-      pushAlert(ntf);
-    }
-  };
-
-  const handleCeoFarmerStatus = (farmerId: string, accountStatus: FarmerAccountStatus) => {
-    setFarmers((prev) =>
-      prev.map((f) =>
-        f.farmerId === farmerId
-          ? { ...f, accountStatus, verified: accountStatus === "verified" }
-          : f
-      )
-    );
-    const { db } = getFirebaseState();
-    if (db && authUser?.emailVerified) {
-      updateDoc(doc(db, "farmers", farmerId), {
-        accountStatus,
-        verified: accountStatus === "verified",
-      }).catch(() => {});
-    }
-  };
-
-  const handleCeoUnlock = (token: string) => {
-    try {
-      window.sessionStorage.setItem(CEO_SESSION_KEY, token);
-    } catch {}
-    setCeoToken(token);
-    setCeoPinModalOpen(false);
-    setPortal("ceo");
-  };
-
-  const handleCeoLock = async () => {
-    if (ceoToken) {
-      fetch("/api/ceo/logout", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${ceoToken}` },
-      }).catch(() => {});
-    }
-    try {
-      window.sessionStorage.removeItem(CEO_SESSION_KEY);
-    } catch {}
-    setCeoToken(null);
-    setPortal("buyer");
-  };
-
-  const handleSecretCeoTrigger = () => {
-    if (ceoToken) {
-      setPortal("ceo");
-    } else {
-      setCeoPinModalOpen(true);
-    }
-  };
-
-  const handleSendTestEmail = async () => {
-    const ntf = await dispatchAdminEmailAlert({
-      eventType: "listing_verified",
-      subject: `Test Email to ${CEO_EMAIL}`,
-      summary: `HappyFarm CEO Command Center test alert triggered at ${new Date().toLocaleTimeString("en-IN")}.`,
-      details: {
-        Recipient: CEO_EMAIL,
-        Status: emailJsReady ? "Live EmailJS Configured" : "Queued (Connect EmailJS Keys)",
-      },
-      actorUid: authUid,
-    });
-    pushAlert(ntf);
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF7F0] text-[#17261A]">
       <Header
         portal={portal}
-        onPortalChange={(next) => {
-          if (next === "ceo" && !ceoToken) {
-            setCeoPinModalOpen(true);
-            return;
-          }
-          setPortal(next);
-        }}
-        emailJsReady={emailJsReady}
-        ceoUnlocked={Boolean(ceoToken)}
-        alertCount={notifications.length}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onSecretCeoTrigger={handleSecretCeoTrigger}
+        onPortalChange={setPortal}
+        supabaseConnected={supabaseLive}
       />
 
       <div className="flex-1">
-        {portal === "farmer" && (
+        {portal === "farmer" ? (
           <FarmerMode
             currentFarmer={currentFarmer}
             authUid={authUid}
@@ -911,6 +779,7 @@ function AppContent() {
             messages={messages}
             agroTwins={agroTwins}
             farmVisits={farmVisits}
+            feedbackResponses={feedbackResponses}
             onRegisterFarmer={handleRegisterFarmer}
             onUpdateFarmerStatus={updateFarmerLiveStatus}
             onLogoutFarmer={() => {
@@ -919,20 +788,15 @@ function AppContent() {
             }}
             onPhoneLinkRequested={handlePhoneLinkRequested}
             onPublishListing={handlePublishListing}
-            onDeleteListing={(id) => {
-              setListings((prev) => prev.filter((l) => l.listingId !== id));
-              const { db } = getFirebaseState();
-              if (db && authUser?.emailVerified) deleteDoc(doc(db, "listings", id)).catch(() => {});
-            }}
+            onDeleteListing={handleDeleteListing}
             onPhotoRejected={handlePhotoRejected}
             onSaveAgroTwin={handleSaveAgroTwin}
             onUpdateFarmVisit={handleUpdateFarmVisit}
+            onMarkOrderDelivered={handleMarkOrderDelivered}
             onOpenChat={(listing) => setChatListing(listing)}
             onSwitchToBuyer={() => setPortal("buyer")}
           />
-        )}
-
-        {portal === "buyer" && (
+        ) : (
           <CustomerMode
             currentBuyer={currentBuyer}
             authUid={authUid}
@@ -942,6 +806,7 @@ function AppContent() {
             messages={messages}
             agroTwins={agroTwins}
             farmVisits={farmVisits}
+            feedbackResponses={feedbackResponses}
             messageCounts={messageCounts}
             onRegisterBuyer={handleRegisterBuyer}
             onLogoutBuyer={() => {
@@ -955,60 +820,22 @@ function AppContent() {
             onOpenReserve={setReserveListing}
             onOpenOrders={() => setOrdersOpen(true)}
             onBookFarmVisit={handleBookFarmVisit}
+            onSubmitFeedback={handleSubmitFeedback}
             onSwitchToFarmer={() => setPortal("farmer")}
-          />
-        )}
-
-        {portal === "ceo" && ceoToken && (
-          <CeoCommandCenter
-            ceoToken={ceoToken}
-            onCeoUnlock={handleCeoUnlock}
-            onCeoLock={handleCeoLock}
-            farmers={farmers}
-            buyers={buyers}
-            listings={listings}
-            orders={orders}
-            messages={messages}
-            farmVisits={farmVisits}
-            notifications={notifications}
-            ceoPaymentConfig={ceoPaymentConfig}
-            onSaveCeoPaymentConfig={handleSaveCeoPaymentConfig}
-            onFarmerStatusChange={handleCeoFarmerStatus}
-            onDeleteFarmer={(id) => {
-              setFarmers((prev) => prev.filter((f) => f.farmerId !== id));
-              const { db } = getFirebaseState();
-              if (db && authUser?.emailVerified) deleteDoc(doc(db, "farmers", id)).catch(() => {});
-            }}
-            onDeleteBuyer={(id) => {
-              setBuyers((prev) => prev.filter((b) => b.buyerId !== id));
-              const { db } = getFirebaseState();
-              if (db && authUser?.emailVerified) deleteDoc(doc(db, "buyers", id)).catch(() => {});
-            }}
-            onEmailConfigSaved={setEmailCfg}
-            onSendTestEmail={handleSendTestEmail}
           />
         )}
       </div>
 
-      <footer className="border-t border-[#E5E0D5] bg-[#FAF7F0] py-6 px-4 sm:px-6 mt-8">
+      <footer className="border-t border-[#E5E0D5] bg-[#FAF7F0] py-6 px-4 sm:px-6">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#506154]">
           <span>© 2026 HappyFarm · Direct From Verified Farms to Your Home</span>
-          <span>Verified Farm-to-Home Fresh Produce Marketplace</span>
+          <span>Powered by Supabase, Gemini AI &amp; HappyFarm Voice Assistant</span>
         </div>
       </footer>
 
-      {/* Live email alert toast is shown ONLY when CEO session is active */}
-      {ceoToken && toastAlert && (
-        <div className="fixed bottom-4 right-4 z-50 max-w-sm w-[calc(100%-2rem)] bg-[#17261A] text-white rounded-xl shadow-lg p-4 border border-white/10 flex items-start gap-3">
-          <Mail className="w-5 h-5 text-[#4CAF50] shrink-0 mt-0.5" />
-          <div className="flex-1 min-w-0">
-            <p className="text-xs font-semibold text-[#A5D6A7]">Alert → {toastAlert.recipientEmail}</p>
-            <p className="text-xs text-white/90 mt-0.5 line-clamp-2">{toastAlert.summary}</p>
-            <p className="text-[10px] text-white/60 mt-1">{toastAlert.channel}</p>
-          </div>
-          <button type="button" onClick={() => setToastAlert(null)} className="text-white/60 hover:text-white cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
+      {statusToast && (
+        <div className="fixed bottom-4 right-4 z-50 max-w-sm bg-[#0F4C81] text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg border border-sky-300/30">
+          {statusToast}
         </div>
       )}
 
@@ -1028,22 +855,6 @@ function AppContent() {
       />
 
       <OrdersDrawer open={ordersOpen} orders={orders} onClose={() => setOrdersOpen(false)} />
-
-      <CeoPinModal
-        open={ceoPinModalOpen}
-        onClose={() => setCeoPinModalOpen(false)}
-        onUnlocked={handleCeoUnlock}
-      />
-
-      <SettingsModal
-        open={settingsOpen && Boolean(ceoToken)}
-        authUser={authUser}
-        projectId={firebaseState.projectId}
-        databaseId={firebaseState.databaseId}
-        configSource={firebaseState.source}
-        onClose={() => setSettingsOpen(false)}
-        onConfigUpdated={setEmailCfg}
-      />
     </div>
   );
 }

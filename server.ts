@@ -5,6 +5,22 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
+import {
+  isEmailProviderConfigured,
+  queueAndSendEmailNotification,
+  retryFailedNotifications,
+} from "./server/emailService.ts";
+import { getSupabaseAdmin, isSupabaseAdminConfigured } from "./server/supabaseAdmin.ts";
+import {
+  buildConsentTwiML,
+  buildQuestionTwiML,
+  createExpiringRecordingUrl,
+  FEEDBACK_QUESTIONS,
+  getVoiceAgentStatus,
+  handleTwilioRecordingCompleted,
+  schedulePostDeliveryFeedbackCall,
+  summarizeFeedbackTranscript,
+} from "./server/voiceAgentService.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,8 +28,6 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
 
-const CEO_DEFAULT_PREVIEW_PIN = String.fromCharCode(56, 48, 57, 57);
-const activeCeoTokens = new Set<string>();
 const mobileCaptureSessions = new Map<
   string,
   {
@@ -27,18 +41,6 @@ const mobileCaptureSessions = new Map<
   }
 >();
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-function getExpectedCeoPin(): string {
-  const envPin = (process.env.CEO_PIN || "").trim();
-  return envPin || CEO_DEFAULT_PREVIEW_PIN;
-}
-
 function cleanOldSessions() {
   const cutoff = Date.now() - 1000 * 60 * 60;
   for (const [id, s] of mobileCaptureSessions.entries()) {
@@ -48,7 +50,7 @@ function cleanOldSessions() {
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  httpOptions: { headers: { "User-Agent": "happyfarm-app" } },
 });
 
 const BLUR_WARNING_MESSAGE =
@@ -60,32 +62,14 @@ const SOFT_LIGHTING_TIP =
 const PRODUCE_EVALUATION_SCHEMA = {
   type: "object",
   properties: {
-    is_clear: {
-      type: "boolean",
-      description:
-        "True whenever any fruit, vegetable, grain, leafy green, spice, or root crop is recognizable—even with normal phone compression, soft edges, slight blur, or dim lighting. False ONLY if the image is completely pitch black, totally blank, solid color, or no crop/food can be identified at all.",
-    },
-    needs_better_lighting_or_focus: {
-      type: "boolean",
-      description:
-        "True if the produce is recognizable (is_clear is true) but focus is slightly soft/blurry, compressed, or lighting is slightly dim. False if the photo is reasonably sharp and well-lit.",
-    },
+    is_clear: { type: "boolean" },
+    needs_better_lighting_or_focus: { type: "boolean" },
     rejection_reason: {
       type: "string",
       enum: ["none", "blurry", "dark", "obstructed", "not_produce"],
-      description:
-        "Use 'none' whenever is_clear is true (including slightly soft or dim photos). Only use 'dark', 'obstructed', 'blurry', or 'not_produce' if completely pitch black, blank, or unidentifiable.",
     },
-    clarity_feedback: {
-      type: "string",
-      description:
-        "If is_clear is false, concise reason explaining the image is blank, pitch black, or unidentifiable. If needs_better_lighting_or_focus is true, provide a brief friendly lighting/focus tip. Otherwise short confirmation of photo clarity.",
-    },
-    crop_name: {
-      type: "string",
-      description:
-        "Specific identified name of the fruit, vegetable, grain, or spice (e.g., 'Desi Red Tomatoes', 'Alphonso Mangoes'). Empty string only if completely unidentifiable.",
-    },
+    clarity_feedback: { type: "string" },
+    crop_name: { type: "string" },
     category: {
       type: "string",
       enum: [
@@ -97,13 +81,8 @@ const PRODUCE_EVALUATION_SCHEMA = {
         "Cash Crop / Cotton",
         "Pulse / Legume",
       ],
-      description: "Primary category of the agricultural crop or produce.",
     },
-    health_score: {
-      type: "integer",
-      description:
-        "Overall freshness and visual health percentage from 0 to 100. Always provide a realistic estimate when the crop is recognizable (use 0 only if completely blank/unidentifiable or totally spoiled).",
-    },
+    health_score: { type: "integer" },
     quality_grade: {
       type: "string",
       enum: [
@@ -112,41 +91,17 @@ const PRODUCE_EVALUATION_SCHEMA = {
         "Grade C: Fair / Quick Sale",
         "Rejected",
       ],
-      description: "Standard market quality grade.",
     },
     edibility_status: {
       type: "string",
       enum: ["Safe & Healthy to Eat", "Consume Soon", "Not Safe to Sell"],
-      description:
-        "Use 'Not Safe to Sell' ONLY if severe mold, rot, heavy pest damage, fungus, or unsafe decay is clearly visible, or if completely blank/unidentifiable.",
     },
-    is_sellable: {
-      type: "boolean",
-      description:
-        "True for all recognizable, safe-to-eat produce (including slightly soft or dim phone photos). False ONLY if completely blank/pitch black/unidentifiable OR clearly spoiled ('Not Safe to Sell').",
-    },
-    inspection_points: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "2 to 3 concise, specific visual observations about color vibrancy, skin firmness, blemishes, moisture, or freshness.",
-    },
-    estimated_price_min_inr: {
-      type: "integer",
-      description: "Fair minimum direct-to-customer retail price per kg in INR (Indian Rupees).",
-    },
-    estimated_price_max_inr: {
-      type: "integer",
-      description: "Fair maximum direct-to-customer retail price per kg in INR (Indian Rupees).",
-    },
-    estimated_price_suggested_inr: {
-      type: "integer",
-      description: "Single recommended fair selling price per kg in INR (Indian Rupees).",
-    },
-    shelf_life_note: {
-      type: "string",
-      description: "Concise 3 to 6 word freshness window (e.g., 'Best within 4–5 days').",
-    },
+    is_sellable: { type: "boolean" },
+    inspection_points: { type: "array", items: { type: "string" } },
+    estimated_price_min_inr: { type: "integer" },
+    estimated_price_max_inr: { type: "integer" },
+    estimated_price_suggested_inr: { type: "integer" },
+    shelf_life_note: { type: "string" },
   },
   required: [
     "is_clear",
@@ -189,12 +144,24 @@ function sanitizeImagePayload(imageBase64: string, mimeType?: string): { data: s
 
 const app = express();
 app.use(express.json({ limit: "15mb" }));
+app.use(express.urlencoded({ extended: false }));
 
+// ---- Platform Integration Status (No Secrets Exposed) ----
+app.get("/api/system/status", (_req, res) => {
+  return res.json({
+    supabaseServerConfigured: isSupabaseAdminConfigured(),
+    emailProviderConfigured: isEmailProviderConfigured(),
+    geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
+    voiceAgent: getVoiceAgentStatus(),
+  });
+});
+
+// ---- AI Produce Evaluation (All Crops: Cotton, Grains, Pulses, Fruits, Vegetables) ----
 app.post("/api/evaluate-produce", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({
-        error: "Gemini API key is not configured on the server. Please check Settings > Secrets.",
+        error: "Gemini API key is not configured on the server.",
       });
     }
 
@@ -204,7 +171,6 @@ app.post("/api/evaluate-produce", async (req, res) => {
     }
 
     const { data, mime } = sanitizeImagePayload(imageBase64, typeof mimeType === "string" ? mimeType : undefined);
-
     if (data.length < 100) {
       return res.status(400).json({ error: "Image file appears empty or corrupted." });
     }
@@ -221,50 +187,31 @@ app.post("/api/evaluate-produce", async (req, res) => {
       .filter(Boolean)
       .join("\n");
 
-    const promptText = `Inspect this farmer's agricultural crop or produce photo in two tolerant, practical steps designed for real-world phone cameras and uploads.
+    const promptText = `Inspect this farmer's agricultural crop or produce photo in two tolerant, practical steps.
 
-STEP 1 — Recognizability Check (Be Tolerant of Real Phone Photos):
-Be forgiving of normal smartphone camera compression, JPEG artifacts, slightly soft focus, minor motion softness, indoor/shade lighting, or gallery uploads.
-- If ANY agricultural crop or produce is recognizable—including cash crops like Cotton (Kapas), grains (wheat/paddy/maize), pulses/legumes (dal/beans), fruits, vegetables, leafy greens, spices, or roots—even if lighting or focus is slightly imperfect, set is_clear to true and rejection_reason to 'none'.
-- If the photo is slightly blurry, soft, compressed, or dim, DO NOT reject it: keep is_clear as true and set needs_better_lighting_or_focus to true.
-- If the photo is sharp and reasonably well-lit, set is_clear to true and needs_better_lighting_or_focus to false.
-- ONLY reject (set is_clear to false) if the image is completely pitch black, totally blank/solid color, completely covered/obstructed, or contains no recognizable agricultural crop/produce at all.
+STEP 1 — Recognizability Check:
+- Accept ANY agricultural crop or produce—including cash crops like Cotton (Kapas), grains (wheat/paddy/maize), pulses/legumes, fruits, vegetables, leafy greens, spices, or roots—even with normal smartphone compression or slight softness.
+- Only reject (is_clear=false) if pitch black, completely blank, solid color, or contains zero recognizable crop/produce.
 
-STEP 2 — Crop Quality, Cleanliness, Moisture/Mold Check & Mandi/Retail Price Estimation (Whenever is_clear is true):
-- Identify the specific crop accurately (e.g., "Raw Seed Cotton (Kapas)", "Basmati Paddy", "Toor Dal", "Desi Red Tomatoes", "Alphonso Mangoes"). Ignore the farmer's optional hint if the photo visibly shows a different crop.
-- Evaluate crop-specific quality criteria:
-  * Cash Crops (like Cotton): fiber brightness & cleanliness, absence of leaf trash/stains, boll maturity, low moisture/dampness, and absence of mold or bollworm damage.
-  * Grains & Pulses: grain uniformity, cleanliness/dust freedom, dryness (moisture absence), broken grain ratio, and pest/mold absence.
-  * Fruits, Vegetables, Leafy Greens & Spices: color vibrancy, firmness, blemishes, stem/leaf freshness, and moisture/mold absence.
-- Assign a realistic health_score (0–100) and matching quality_grade:
-  * 85–100: "Grade A: Premium Fresh"
-  * 65–84: "Grade B: Good / Ripe"
-  * 40–64: "Grade C: Fair / Quick Sale"
-  * Below 40 or clearly spoiled/moldy/rotten: "Rejected"
-- Assign edibility_status (for non-edible cash crops like Cotton, use "Safe & Healthy to Eat" if clean & market-safe so the listing is accepted, and "Not Safe to Sell" if severely molded/damaged):
-  * "Safe & Healthy to Eat" for clean, wholesome, market-ready crops/produce
-  * "Consume Soon" for ripe, slightly bruised, or wilted-but-usable produce
-  * "Not Safe to Sell" ONLY if clearly visible mold, severe rot, fungal patches, oozing decay, or significant pest damage is present (MUST set is_sellable to false!)
-- Provide 2 to 3 crisp visual inspection_points describing fiber/crop cleanliness, moisture/mold absence, color vibrancy, or firmness.
-- Suggest realistic Indian mandi/direct-to-customer retail INR (₹/kg) prices based on the crop and grade (min, max, and single suggested price). E.g. Raw Cotton ~₹65–₹82/kg, Wheat ~₹26–₹36/kg, Pulses ~₹100–₹165/kg, Alphonso Mangoes ~₹380–₹550/kg.
-- Provide a brief shelf_life_note (e.g. "Best within 4–5 days" or "Store dry · 6+ months").
+STEP 2 — Crop Quality, Cleanliness, Moisture/Mold Check & INR Mandi/Retail Price Estimation:
+- For Cotton / Cash Crops: fiber brightness & cleanliness, trash/stain absence, moisture dryness, no mold/bollworm damage.
+- For Grains & Pulses: grain uniformity, cleanliness, moisture dryness, broken ratio, no weevil/mold.
+- For Fruits, Vegetables, Leafy Greens & Spices: color vibrancy, firmness, blemishes, freshness, no mold/rot.
+- Map health_score (0–100) to quality_grade: 85–100 Grade A, 65–84 Grade B, 40–64 Grade C, <40 Rejected.
+- For safe/clean non-edible cash crops like Cotton, set edibility_status to "Safe & Healthy to Eat" so listings pass validation.
+- Provide 3 crisp inspection_points covering cleanliness/fiber quality, moisture/mold absence, and appearance.
+- Estimate realistic Indian mandi/retail INR (₹/kg) prices (min, max, suggested).
+- Provide a brief shelf_life_note.
 
 ${contextLines}`;
 
     const interaction = await ai.interactions.create({
       model: "gemini-helium",
       system_instruction:
-        "You are a supportive, practical agricultural quality inspector and Indian mandi pricing analyst. Always accept recognizable produce photos from everyday smartphone cameras even if focus or lighting is slightly imperfect—only reject pitch-black, totally blank, or completely unidentifiable images. Respond strictly in the requested JSON schema.",
+        "You are an expert Indian agricultural quality inspector and mandi pricing analyst. Respond strictly in the requested JSON schema.",
       input: [
-        {
-          type: "image",
-          mime_type: mime,
-          data,
-        },
-        {
-          type: "text",
-          text: promptText,
-        },
+        { type: "image", mime_type: mime, data },
+        { type: "text", text: promptText },
       ],
       store: false,
       response_format: {
@@ -276,14 +223,10 @@ ${contextLines}`;
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
-      return res.status(502).json({
-        error: "Vision AI returned an empty response. Please try capturing the photo again.",
-      });
+      return res.status(502).json({ error: "Vision AI returned an empty response." });
     }
 
     const parsed = JSON.parse(rawText);
-
-    // Enforce safety & relaxed blur consistency server-side
     if (!parsed.is_clear) {
       parsed.needs_better_lighting_or_focus = false;
       parsed.is_sellable = false;
@@ -291,49 +234,97 @@ ${contextLines}`;
       parsed.quality_grade = "Rejected";
       parsed.edibility_status = "Not Safe to Sell";
       parsed.clarity_feedback = BLUR_WARNING_MESSAGE;
-      parsed.inspection_points = Array.isArray(parsed.inspection_points)
-        ? parsed.inspection_points.slice(0, 3)
-        : [];
+      parsed.inspection_points = Array.isArray(parsed.inspection_points) ? parsed.inspection_points.slice(0, 3) : [];
     } else if (parsed.edibility_status === "Not Safe to Sell" || parsed.health_score < 40) {
       parsed.is_sellable = false;
       parsed.quality_grade = "Rejected";
       parsed.edibility_status = "Not Safe to Sell";
-      parsed.needs_better_lighting_or_focus = Boolean(parsed.needs_better_lighting_or_focus);
-      if (parsed.needs_better_lighting_or_focus) {
-        parsed.clarity_feedback = SOFT_LIGHTING_TIP;
-      }
+      if (parsed.needs_better_lighting_or_focus) parsed.clarity_feedback = SOFT_LIGHTING_TIP;
     } else {
       parsed.is_sellable = true;
-      parsed.needs_better_lighting_or_focus = Boolean(parsed.needs_better_lighting_or_focus);
-      if (parsed.needs_better_lighting_or_focus) {
-        parsed.clarity_feedback = SOFT_LIGHTING_TIP;
-      }
-      parsed.health_score = Math.max(40, Math.min(100, Math.round(Number(parsed.health_score) || 70)));
-      const minP = Math.max(1, Math.round(Number(parsed.estimated_price_min_inr) || 20));
+      if (parsed.needs_better_lighting_or_focus) parsed.clarity_feedback = SOFT_LIGHTING_TIP;
+      parsed.health_score = Math.max(40, Math.min(100, Math.round(Number(parsed.health_score) || 75)));
+      const minP = Math.max(1, Math.round(Number(parsed.estimated_price_min_inr) || 25));
       const maxP = Math.max(minP, Math.round(Number(parsed.estimated_price_max_inr) || minP + 15));
-      const sugP = Math.min(
-        maxP,
-        Math.max(minP, Math.round(Number(parsed.estimated_price_suggested_inr) || Math.round((minP + maxP) / 2)))
-      );
+      const sugP = Math.min(maxP, Math.max(minP, Math.round(Number(parsed.estimated_price_suggested_inr) || Math.round((minP + maxP) / 2))));
       parsed.estimated_price_min_inr = minP;
       parsed.estimated_price_max_inr = maxP;
       parsed.estimated_price_suggested_inr = sugP;
-      parsed.inspection_points = Array.isArray(parsed.inspection_points)
-        ? parsed.inspection_points.slice(0, 3)
-        : [];
+      parsed.inspection_points = Array.isArray(parsed.inspection_points) ? parsed.inspection_points.slice(0, 3) : [];
     }
 
     return res.json(parsed);
   } catch (err: any) {
     console.error("[evaluate-produce] Error:", err?.message || err);
     const status = typeof err?.status === "number" ? err.status : 500;
-    const message =
-      status === 429
-        ? "Vision AI quota limit reached. Please wait a moment and try again."
-        : status === 401 || status === 403
-          ? "Gemini API authentication failed. Please check Settings > Secrets."
-          : err?.message || "Failed to evaluate produce photo. Please try again.";
-    return res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    return res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: err?.message || "Failed to evaluate produce photo.",
+    });
+  }
+});
+
+// ---- AI Product Intelligence (Detailed Fruit/Crop Information) ----
+app.post("/api/product-intelligence", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "Gemini API key is not configured on the server." });
+    }
+    const { cropName, category, grade, healthScore, location, visualSummary } = req.body ?? {};
+    if (!cropName || typeof cropName !== "string") {
+      return res.status(400).json({ error: "cropName is required." });
+    }
+
+    const promptText = `Provide honest, general agricultural & culinary reference information for the Indian agricultural product below.
+
+Product: ${cropName}
+Category: ${category || "Agricultural Produce"}
+Observed Grade: ${grade || "Not graded"}
+Observed Quality Score: ${healthScore ?? "N/A"}%
+Farm Origin: ${location || "India"}
+Visual Observations: ${Array.isArray(visualSummary) ? visualSummary.join("; ") : "None"}
+
+IMPORTANT RULES:
+- Do NOT fabricate exact lab-tested nutritional numbers, pesticide-free status, organic certifications, or lab reports.
+- Label general nutrition/vitamins as "General reference estimate (not lab-tested for this batch)".
+- For non-edible cash crops like Cotton, note culinary uses as "Not applicable (textile/fiber crop)" and describe fiber handling & storage instead.
+- If verified information is unavailable, explicitly write "Unavailable — verify directly with farmer".
+
+Return JSON with exact keys:
+{
+  "localIndianName": string,
+  "scientificName": string,
+  "nutritionalSummary": string,
+  "vitaminsAndMinerals": string[],
+  "culinaryUses": string[],
+  "storageRecommendations": string,
+  "recommendedStorageTemp": string,
+  "shelfLifeEstimate": string,
+  "seasonalAvailabilityIndia": string,
+  "growingSeason": string,
+  "ripenessInformation": string,
+  "gradeExplanation": string,
+  "transportationRecommendations": string,
+  "visibleDefectsNote": string,
+  "disclaimer": string
+}`;
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      system_instruction:
+        "You are an honest Indian agricultural scientist powering HappyFarm Product Intelligence. Never invent certifications, pesticide-free claims, or batch lab results. Respond strictly in valid JSON.",
+      input: [{ type: "text", text: promptText }],
+      store: false,
+      response_format: { type: "text", mime_type: "application/json" },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      return res.status(502).json({ error: "Product Intelligence AI returned empty response." });
+    }
+    return res.json(JSON.parse(rawText));
+  } catch (err: any) {
+    console.error("[product-intelligence] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Failed to generate product intelligence." });
   }
 });
 
@@ -341,9 +332,7 @@ ${contextLines}`;
 app.post("/api/analyze-farm", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
-      return res.status(503).json({
-        error: "Gemini API key is not configured on the server.",
-      });
+      return res.status(503).json({ error: "Gemini API key is not configured on the server." });
     }
 
     const { imageBase64, soilInputs, farmerName, location } = req.body ?? {};
@@ -358,14 +347,7 @@ Soil inputs:
 - N-P-K: ${String(soil.nitrogen || "-")}-${String(soil.phosphorus || "-")}-${String(soil.potassium || "-")}
 - Acreage: ${String(soil.acreage || "Not specified").slice(0, 16)} acres
 
-Return JSON with:
-- overallHealthScore (30-100)
-- bestZoneHeadline (e.g., "Plot A — High Fertility & Optimal Moisture (92/100)")
-- verdictSummary (clearly explain which farm zone is best/nice and which need irrigation/nutrients)
-- soilAssessment (concise soil insight)
-- irrigationPriority (actionable irrigation plan)
-- zones (9 items representing a 3x3 grid Plot A..Plot I with zoneId, name, row 0-2, col 0-2, healthScore, moistureScore, fertilityScore, status 'optimal'|'moderate'|'needs_water', note)
-- cropPredictions (top 3 profitable & climate-suitable crops with cropName, category, suitabilityScore, expectedYieldPerAcre, estimatedProfitPerAcreInr, irrigationSchedule, fertilizerAdvice, reason)`;
+Return JSON with overallHealthScore (30-100), bestZoneHeadline, verdictSummary, soilAssessment, irrigationPriority, zones (9 items for 3x3 grid Plot A..Plot I), and cropPredictions (top 3 crops).`;
 
     const inputParts: any[] = [];
     if (typeof imageBase64 === "string" && imageBase64.length > 100) {
@@ -377,13 +359,10 @@ Return JSON with:
     const interaction = await ai.interactions.create({
       model: "gemini-helium",
       system_instruction:
-        "You are an expert Indian precision-agronomy AI powering AgroTwin 3D Digital Twin. Respond strictly with valid JSON matching the requested schema.",
+        "You are an expert Indian precision-agronomy AI powering AgroTwin 3D Digital Twin. Respond strictly with valid JSON.",
       input: inputParts,
       store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-      },
+      response_format: { type: "text", mime_type: "application/json" },
     });
 
     const rawText = interaction.output_text?.trim();
@@ -397,30 +376,408 @@ Return JSON with:
   }
 });
 
-// ---- CEO Command Center PIN Verification ----
-app.post("/api/ceo/verify-pin", (req, res) => {
-  const pin = typeof req.body?.pin === "string" ? req.body.pin.trim() : "";
-  if (!pin) {
-    return res.status(400).json({ error: "Please enter the CEO PIN." });
+// ---- Automated Server-Side Event Email Notification ----
+app.post("/api/events/notify", async (req, res) => {
+  try {
+    const { eventKey, eventType, title, description, details, transaction } = req.body ?? {};
+    if (!eventType || !title || !description) {
+      return res.status(400).json({ error: "eventType, title, and description are required." });
+    }
+    const result = await queueAndSendEmailNotification({
+      eventKey: typeof eventKey === "string" ? eventKey : undefined,
+      eventType: String(eventType).slice(0, 80),
+      title: String(title).slice(0, 180),
+      description: String(description).slice(0, 600),
+      details: details && typeof details === "object" ? details : undefined,
+      transaction: transaction && typeof transaction === "object" ? transaction : undefined,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[events/notify] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Notification dispatch failed." });
   }
-  const expected = getExpectedCeoPin();
-  if (!safeEqual(pin, expected)) {
-    return res.status(401).json({ error: "Invalid CEO PIN. Please try again." });
-  }
-  const token = crypto.randomBytes(24).toString("hex");
-  activeCeoTokens.add(token);
-  return res.json({
-    ok: true,
-    token,
-    usingDefaultPreviewPin: !((process.env.CEO_PIN || "").trim()),
-  });
 });
 
-app.post("/api/ceo/logout", (req, res) => {
-  const authHeader = req.headers.authorization || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  if (token) activeCeoTokens.delete(token);
-  return res.json({ ok: true });
+app.post("/api/notifications/retry", async (_req, res) => {
+  const result = await retryFailedNotifications(3);
+  return res.json(result);
+});
+
+// ---- Server-Validated Order Creation (Internal 95% Farmer / 5% Platform Calculation) ----
+app.post("/api/orders", async (req, res) => {
+  try {
+    const b = req.body ?? {};
+    const orderId = typeof b.orderId === "string" && b.orderId.trim()
+      ? b.orderId.trim()
+      : `ord-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+    const totalAmount = Math.max(0, Math.round((Number(b.totalPrice) || 0) * 100) / 100);
+    const platformCommissionAmount = Math.round(totalAmount * 0.05 * 100) / 100;
+    const farmerPayoutAmount = Math.round((totalAmount - platformCommissionAmount) * 100) / 100;
+
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      await supabase.from("orders").upsert({
+        order_id: orderId,
+        listing_id: b.listingId,
+        crop_name: b.cropName,
+        image_url: b.imageUrl || null,
+        buyer_name: b.buyerName || "HappyFarm Buyer",
+        buyer_email: b.buyerEmail || "",
+        buyer_phone: b.buyerPhone || null,
+        farmer_id: b.farmerId || null,
+        farmer_name: b.farmerName || "",
+        farmer_phone: b.farmerPhone || "",
+        location: b.location || "",
+        quantity_kg: Number(b.quantityKg) || 1,
+        price_per_kg: Number(b.pricePerKg) || totalAmount,
+        total_price: totalAmount,
+        farmer_payout_amount: farmerPayoutAmount,
+        platform_commission_amount: platformCommissionAmount,
+        settlement_status: "pending_manual_settlement",
+        payment_status: b.paymentStatus || "paid",
+        payment_ref: b.paymentRef || null,
+        fulfillment: b.fulfillment === "delivery" ? "delivery" : "pickup",
+        note: b.note || "",
+        feedback_call_opt_in: b.feedbackCallOptIn !== false,
+        preferred_language: b.preferredLanguage || "en-IN",
+        status: "confirmed",
+      });
+
+      await supabase.from("transaction_logs").insert({
+        order_id: orderId,
+        event_type: b.paymentStatus === "failed" ? "payment_failed" : "order_payment_recorded",
+        total_amount: totalAmount,
+        farmer_payout_amount: farmerPayoutAmount,
+        platform_commission_amount: platformCommissionAmount,
+        payment_status: b.paymentStatus || "paid",
+        payment_ref: b.paymentRef || null,
+        settlement_provider: "manual_pending_integration",
+        metadata: {
+          note: "Automated bank split pending Razorpay Route or Cashfree Easy Split integration.",
+        },
+      });
+    }
+
+    const emailResult = await queueAndSendEmailNotification({
+      eventKey: `order:${orderId}:${b.paymentStatus || "paid"}`,
+      eventType: b.paymentStatus === "failed" ? "security_payment_failed" : "transaction_order_paid",
+      title:
+        b.paymentStatus === "failed"
+          ? `Payment Failed: Order ${orderId}`
+          : `New Transaction: ${b.quantityKg} kg ${b.cropName}`,
+      description:
+        b.paymentStatus === "failed"
+          ? `A payment attempt failed for order ${orderId} (${b.cropName}).`
+          : `${b.buyerName} placed an order with ${b.farmerName}. Internal 95%/5% split logged (settlement pending payment gateway split integration).`,
+      details: {
+        "Order ID": orderId,
+        "Product": b.cropName,
+        "Quantity": `${b.quantityKg} kg`,
+        "Buyer": `${b.buyerName} (${b.buyerEmail})`,
+        "Farmer": `${b.farmerName} (${b.farmerPhone})`,
+        "Fulfillment": b.fulfillment === "delivery" ? "Local Delivery" : "Farm Pickup",
+        "Feedback Call Opt-In": b.feedbackCallOptIn !== false ? "Yes" : "Opted Out",
+      },
+      transaction: {
+        "Total Transaction Amount": `₹${totalAmount.toFixed(2)}`,
+        "Farmer Payout (95%)": `₹${farmerPayoutAmount.toFixed(2)}`,
+        "Platform Commission (5%)": `₹${platformCommissionAmount.toFixed(2)}`,
+        "Payment Status": b.paymentStatus || "paid",
+        "Reference ID": b.paymentRef || "Direct Checkout",
+        "Settlement Status": "Pending manual settlement (Route/Easy Split not yet integrated)",
+      },
+    });
+
+    return res.json({
+      ok: true,
+      orderId,
+      totalAmount,
+      farmerPayoutAmount,
+      platformCommissionAmount,
+      settlementStatus: "pending_manual_settlement",
+      emailStatus: emailResult.status,
+    });
+  } catch (err: any) {
+    console.error("[POST /api/orders] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Failed to record order." });
+  }
+});
+
+// ---- Mark Order Delivered → Automatically Schedule AI Voice Feedback Call ----
+app.post("/api/orders/:orderId/deliver", async (req, res) => {
+  try {
+    const orderId = req.params.orderId;
+    const {
+      buyerId,
+      buyerUid,
+      farmerId,
+      farmerUid,
+      buyerName,
+      buyerPhone,
+      farmerName,
+      cropName,
+      preferredLanguage,
+      feedbackCallOptIn,
+    } = req.body ?? {};
+
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
+      await supabase
+        .from("orders")
+        .update({ status: "delivered", delivered_at: new Date().toISOString() })
+        .eq("order_id", orderId);
+    }
+
+    const callResult = await schedulePostDeliveryFeedbackCall({
+      orderId,
+      buyerId,
+      buyerUid,
+      farmerId,
+      farmerUid,
+      buyerName: buyerName || "Valued Buyer",
+      farmerName: farmerName || "HappyFarm Farmer",
+      cropName: cropName || "Agricultural Produce",
+      buyerPhone: buyerPhone || "",
+      language: preferredLanguage || "en-IN",
+      optIn: feedbackCallOptIn !== false,
+    });
+
+    await queueAndSendEmailNotification({
+      eventKey: `order_delivered:${orderId}`,
+      eventType: "order_delivered",
+      title: `Order Delivered: ${cropName || orderId}`,
+      description: `Order ${orderId} was marked delivered. AI Voice Feedback Agent status: ${callResult.status}.`,
+      details: {
+        "Order ID": orderId,
+        "Product": cropName || "Produce",
+        "Buyer": buyerName || "Buyer",
+        "Farmer": farmerName || "Farmer",
+        "Voice Call Status": callResult.status,
+        "Voice Call Note": callResult.message,
+      },
+    });
+
+    return res.json({
+      ok: true,
+      orderId,
+      status: "delivered",
+      feedbackCall: callResult,
+    });
+  } catch (err: any) {
+    console.error("[deliver] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Failed to mark order delivered." });
+  }
+});
+
+// ---- Twilio Voice Webhooks (Consent-First AI Feedback Agent) ----
+app.post("/api/voice/twiml/start", (req, res) => {
+  const callId = String(req.query.callId || "");
+  const orderId = String(req.query.orderId || "");
+  const lang = String(req.query.lang || "en-IN");
+  res.type("text/xml").send(buildConsentTwiML(callId, orderId, lang));
+});
+
+app.post("/api/voice/twiml/consent", async (req, res) => {
+  const callId = String(req.query.callId || "");
+  const orderId = String(req.query.orderId || "");
+  let lang = String(req.query.lang || "en-IN");
+  const digit = String(req.body?.Digits || "").trim();
+  const speech = String(req.body?.SpeechResult || "").toLowerCase();
+
+  // Language switching shortcut
+  if (digit === "3" || speech.includes("hindi") || speech.includes("हिंदी")) {
+    lang = "hi-IN";
+    return res.type("text/xml").send(buildConsentTwiML(callId, orderId, lang));
+  }
+  if (digit === "4" || speech.includes("telugu") || speech.includes("తెలుగు")) {
+    lang = "te-IN";
+    return res.type("text/xml").send(buildConsentTwiML(callId, orderId, lang));
+  }
+
+  const consented =
+    digit === "1" ||
+    /\b(yes|yeah|sure|ok|okay|consent|agree|haan|avunu)\b/i.test(speech);
+  const declined =
+    digit === "2" ||
+    /\b(no|nope|decline|stop|don't|do not|nahi|vaddu)\b/i.test(speech);
+
+  const supabase = getSupabaseAdmin();
+  if (declined || !consented) {
+    if (supabase && callId) {
+      await supabase
+        .from("feedback_calls")
+        .update({ status: "declined_consent", recording_consent: false })
+        .eq("call_id", callId);
+    }
+    return res
+      .type("text/xml")
+      .send(
+        `<?xml version="1.0" encoding="UTF-8"?><Response><Say language="${lang}">No problem at all. We respect your choice and will not record or repeat this call. Thank you for buying from HappyFarm!</Say><Hangup/></Response>`
+      );
+  }
+
+  if (supabase && callId) {
+    await supabase
+      .from("feedback_calls")
+      .update({
+        status: "in_progress",
+        recording_consent: true,
+        consent_recorded_at: new Date().toISOString(),
+        language: lang,
+      })
+      .eq("call_id", callId);
+  }
+
+  return res.type("text/xml").send(
+    buildQuestionTwiML({
+      callId,
+      orderId,
+      questionIndex: 0,
+      language: lang,
+      enableRecordingNow: true,
+      prefixMessage: "Thank you for your consent! Let's begin with a few quick questions.",
+    })
+  );
+});
+
+app.post("/api/voice/twiml/answer", async (req, res) => {
+  const callId = String(req.query.callId || "");
+  const orderId = String(req.query.orderId || "");
+  const lang = String(req.query.lang || "en-IN");
+  const qIndex = Number(req.query.q) || 0;
+  const answer = String(req.body?.SpeechResult || "").trim();
+
+  const supabase = getSupabaseAdmin();
+  let updatedTranscript: Array<{ question: string; answer: string }> = [];
+  let cropName = "Agricultural Produce";
+
+  if (supabase && callId) {
+    const { data: call } = await supabase
+      .from("feedback_calls")
+      .select("transcript, crop_name, farmer_id, farmer_uid, buyer_uid, buyer_name, farmer_name")
+      .eq("call_id", callId)
+      .maybeSingle();
+
+    const prev = Array.isArray(call?.transcript) ? call.transcript : [];
+    updatedTranscript = [
+      ...prev,
+      { question: FEEDBACK_QUESTIONS[qIndex] || `Question ${qIndex + 1}`, answer: answer || "(No response)" },
+    ];
+    cropName = call?.crop_name || cropName;
+
+    const isDone = qIndex + 1 >= FEEDBACK_QUESTIONS.length;
+    await supabase
+      .from("feedback_calls")
+      .update({
+        transcript: updatedTranscript,
+        current_question_index: qIndex + 1,
+        ...(isDone ? { status: "completed", completed_at: new Date().toISOString() } : {}),
+      })
+      .eq("call_id", callId);
+
+    if (isDone) {
+      const summary = await summarizeFeedbackTranscript(updatedTranscript, cropName);
+      await supabase
+        .from("feedback_calls")
+        .update({
+          ai_summary: summary.aiSummary,
+          satisfaction_score: summary.satisfactionScore,
+        })
+        .eq("call_id", callId);
+
+      await supabase.from("feedback_responses").insert({
+        order_id: orderId,
+        call_id: callId,
+        buyer_uid: call?.buyer_uid || null,
+        farmer_id: call?.farmer_id || null,
+        farmer_uid: call?.farmer_uid || null,
+        source: "voice_call",
+        received_successfully: summary.receivedSuccessfully,
+        quality_satisfied: summary.qualitySatisfied,
+        was_fresh: summary.wasFresh,
+        price_reasonable: summary.priceReasonable,
+        farmer_experience: summary.farmerExperience,
+        would_purchase_again: summary.wouldPurchaseAgain,
+        suggestions: summary.suggestions,
+        satisfaction_score: summary.satisfactionScore,
+        ai_summary: summary.aiSummary,
+      });
+    }
+  }
+
+  return res.type("text/xml").send(
+    buildQuestionTwiML({
+      callId,
+      orderId,
+      questionIndex: qIndex + 1,
+      language: lang,
+    })
+  );
+});
+
+app.post("/api/voice/status", async (req, res) => {
+  const callId = String(req.query.callId || "");
+  const callStatus = String(req.body?.CallStatus || "").toLowerCase();
+  const duration = Number(req.body?.CallDuration || 0);
+  const supabase = getSupabaseAdmin();
+
+  if (supabase && callId) {
+    const mapped =
+      callStatus === "completed"
+        ? "completed"
+        : callStatus === "no-answer"
+          ? "no_answer"
+          : callStatus === "busy"
+            ? "busy"
+            : callStatus === "failed" || callStatus === "canceled"
+              ? "failed"
+              : "in_progress";
+    await supabase
+      .from("feedback_calls")
+      .update({
+        status: mapped,
+        ...(duration > 0 ? { duration_seconds: duration } : {}),
+        ...(mapped === "completed" ? { completed_at: new Date().toISOString() } : {}),
+      })
+      .eq("call_id", callId);
+  }
+  return res.sendStatus(200);
+});
+
+app.post("/api/voice/recording", async (req, res) => {
+  const callId = String(req.query.callId || "");
+  const recordingSid = String(req.body?.RecordingSid || "");
+  const recordingUrl = String(req.body?.RecordingUrl || "");
+  const duration = Number(req.body?.RecordingDuration || 0);
+
+  if (callId && recordingSid && recordingUrl) {
+    handleTwilioRecordingCompleted({
+      callId,
+      twilioRecordingSid: recordingSid,
+      recordingUrl,
+      durationSeconds: duration,
+    }).catch((err) => console.error("[recording] Error:", err));
+  }
+  return res.sendStatus(200);
+});
+
+// Expiring signed recording link endpoint (never exposes public permanent URLs)
+app.get("/api/voice/recordings/:callId/link", async (req, res) => {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return res.status(503).json({ error: "Supabase server client not configured." });
+
+  const { data: call } = await supabase
+    .from("feedback_calls")
+    .select("recording_storage_path, recording_consent")
+    .eq("call_id", req.params.callId)
+    .maybeSingle();
+
+  if (!call || !call.recording_consent || !call.recording_storage_path) {
+    return res.status(404).json({ error: "No consented recording found for this call." });
+  }
+  const signedUrl = await createExpiringRecordingUrl(call.recording_storage_path, 3600);
+  if (!signedUrl) return res.status(500).json({ error: "Could not create signed link." });
+  return res.json({ signedUrl, expiresInSeconds: 3600 });
 });
 
 // ---- Mobile Phone Camera Capture Relay (?mode=mobile-capture&sessionId=...) ----
@@ -468,13 +825,10 @@ app.post("/api/capture-sessions/:sessionId/upload", (req, res) => {
     return res.status(400).json({ error: "Valid image data URL required." });
   }
   const existing = mobileCaptureSessions.get(sessionId);
-  const farmerName = existing?.farmerName || (typeof req.body?.farmerName === "string" ? req.body.farmerName.trim().slice(0, 80) : "Farmer");
-  const farmerEmail = existing?.farmerEmail || (typeof req.body?.farmerEmail === "string" ? req.body.farmerEmail.trim().slice(0, 120) : "");
-
   const updated = {
     sessionId,
-    farmerName,
-    farmerEmail,
+    farmerName: existing?.farmerName || "Farmer",
+    farmerEmail: existing?.farmerEmail || "",
     status: "captured" as const,
     imageDataUrl,
     capturedAt: new Date().toISOString(),

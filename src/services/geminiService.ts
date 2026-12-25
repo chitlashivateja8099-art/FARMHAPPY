@@ -4,6 +4,8 @@ import type {
   AgroTwinZone,
   ProduceCategory,
   ProduceEvaluationResult,
+  ProduceListing,
+  ProductIntelligence,
 } from "../types";
 import { compressImageForAI, safeParseJsonResponse } from "../utils/security";
 
@@ -275,7 +277,7 @@ export async function evaluateProduceWithAI(
   const clientKey = getClientGeminiApiKey();
   if (!clientKey) {
     throw new Error(
-      `AI Quality Check endpoint unavailable (${serverFailure}). Add VITE_GEMINI_API_KEY in Vercel environment variables or enter your Gemini API Key in CEO Settings.`
+      `AI Quality Check endpoint unavailable (${serverFailure}). Add GEMINI_API_KEY on the server or VITE_GEMINI_API_KEY in environment variables.`
     );
   }
 
@@ -342,6 +344,85 @@ ${contextLines}`;
     compressed
   );
   return normalizeProduceResult(raw);
+}
+
+export async function generateProductIntelligence(
+  listing: ProduceListing
+): Promise<ProductIntelligence> {
+  // 1. Try server-side Gemini endpoint first
+  try {
+    const resp = await fetch("/api/product-intelligence", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cropName: listing.cropName,
+        category: listing.category,
+        grade: listing.grade,
+        healthScore: listing.healthScore,
+        location: listing.location,
+        visualSummary: listing.visualSummary,
+      }),
+    });
+    const parsed = await safeParseJsonResponse<ProductIntelligence>(resp);
+    if (parsed.ok && parsed.data) {
+      return { ...parsed.data, source: "gemini_server" };
+    }
+  } catch {
+    // Fall through to browser Gemini key if available
+  }
+
+  // 2. Client-side Gemini fallback for static deployments
+  const clientKey = getClientGeminiApiKey();
+  if (clientKey) {
+    try {
+      const data = await callGeminiDirectJson<ProductIntelligence>(
+        clientKey,
+        "You are an honest Indian agricultural scientist. Never invent lab results, organic/pesticide-free certifications, or batch-specific test numbers. Return valid JSON only.",
+        `Generate general reference product intelligence for:
+Product: ${listing.cropName}
+Category: ${listing.category}
+Grade: ${listing.grade} (${listing.healthScore}%)
+Origin: ${listing.location}
+Observations: ${listing.visualSummary.join("; ")}
+
+Return JSON with keys: localIndianName, scientificName, nutritionalSummary, vitaminsAndMinerals (array), culinaryUses (array), storageRecommendations, recommendedStorageTemp, shelfLifeEstimate, seasonalAvailabilityIndia, growingSeason, ripenessInformation, gradeExplanation, transportationRecommendations, visibleDefectsNote, disclaimer.`
+      );
+      return { ...data, source: "gemini_client" };
+    } catch {
+      // Fall through to honest unavailable response
+    }
+  }
+
+  // 3. Honest fallback (never fabricates lab values or certifications)
+  return {
+    localIndianName: listing.localName || "Unavailable — verify with farmer",
+    scientificName: listing.scientificName || "Unavailable — connect Gemini AI key for lookup",
+    nutritionalSummary:
+      "Verified batch-specific nutritional lab data is unavailable. Configure GEMINI_API_KEY (server) or VITE_GEMINI_API_KEY for general AI agricultural reference guidance.",
+    vitaminsAndMinerals: ["Unavailable — batch not lab-tested"],
+    culinaryUses:
+      listing.category === "Cash Crop / Cotton"
+        ? ["Not applicable (commercial fiber / cash crop)"]
+        : ["Connect Gemini AI key for culinary suggestions, or ask the farmer directly."],
+    storageRecommendations:
+      listing.category === "Cash Crop / Cotton" || listing.category === "Grain" || listing.category === "Pulse / Legume"
+        ? "Store in clean, dry, moisture-free bags away from direct ground contact and humidity."
+        : "Keep in a cool, ventilated space or appropriate cold storage to retain freshness.",
+    recommendedStorageTemp: "Unavailable — verify recommended cold-chain temp with farmer",
+    shelfLifeEstimate: listing.shelfLifeNote || "Unavailable",
+    seasonalAvailabilityIndia: "Unavailable — confirm seasonal availability with grower",
+    growingSeason: listing.growingSeason || "Unavailable",
+    ripenessInformation: `${listing.grade} · ${listing.edibilityStatus}`,
+    gradeExplanation: `Graded visually at ${listing.healthScore}% quality (${listing.grade}). Not a laboratory certification.`,
+    transportationRecommendations: "Use ventilated crates or dry moisture-barrier sacks during transit to prevent bruising or dampness.",
+    visibleDefectsNote:
+      listing.visualSummary.length > 0
+        ? listing.visualSummary.join(" ")
+        : "No specific defect notes recorded.",
+    disclaimer:
+      "AI-generated general reference estimates are unavailable until a Gemini API key is configured. No organic, pesticide-free, or laboratory certifications are claimed.",
+    source: "unavailable",
+  };
 }
 
 export interface AnalyzeFarmInput {

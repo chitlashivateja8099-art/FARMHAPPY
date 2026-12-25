@@ -1,4 +1,6 @@
-export type PortalMode = "farmer" | "buyer" | "ceo";
+export type PortalMode = "farmer" | "buyer";
+
+export type PreferredLanguage = "en-IN" | "hi-IN" | "te-IN";
 
 export type ProduceCategory =
   | "Vegetable"
@@ -45,6 +47,25 @@ export interface ProduceEvaluationResult {
   shelf_life_note: string;
 }
 
+export interface ProductIntelligence {
+  localIndianName: string;
+  scientificName: string;
+  nutritionalSummary: string;
+  vitaminsAndMinerals: string[];
+  culinaryUses: string[];
+  storageRecommendations: string;
+  recommendedStorageTemp: string;
+  shelfLifeEstimate: string;
+  seasonalAvailabilityIndia: string;
+  growingSeason: string;
+  ripenessInformation: string;
+  gradeExplanation: string;
+  transportationRecommendations: string;
+  visibleDefectsNote: string;
+  disclaimer: string;
+  source?: "gemini_server" | "gemini_client" | "unavailable";
+}
+
 export type FarmerLiveStatus =
   | "Online Now"
   | "Capturing Photo"
@@ -62,6 +83,8 @@ export interface FarmerProfile {
   aadhaarMasked: string;
   aadhaarHash: string;
   location: string;
+  farmBio?: string;
+  growingSeason?: string;
   verified: boolean;
   accountStatus: FarmerAccountStatus;
   liveStatus: FarmerLiveStatus;
@@ -81,6 +104,9 @@ export interface BuyerProfile {
   ownerUid: string;
   fullName: string;
   email: string;
+  phoneNumber?: string;
+  feedbackCallOptIn?: boolean;
+  preferredLanguage?: PreferredLanguage;
   liveStatus: BuyerLiveStatus;
   lastSeen: string;
   createdAt: string;
@@ -95,6 +121,8 @@ export interface ProduceListing {
   farmerPhone: string;
   location: string;
   cropName: string;
+  localName?: string;
+  scientificName?: string;
   category: ProduceCategory;
   quantityKg: number;
   imageUrl: string;
@@ -106,26 +134,27 @@ export interface ProduceListing {
   estimatedPriceMin: number;
   estimatedPriceMax: number;
   farmerPricePerKg: number;
+  bulkDiscountNote?: string;
+  harvestDate?: string;
+  growingSeason?: string;
   shelfLifeNote: string;
+  aiIntelligence?: ProductIntelligence;
   aadhaarVerified: boolean;
-  status: "active" | "sold_out";
+  status: "active" | "sold_out" | "archived";
   createdAt: string;
   isUserUploaded?: boolean;
-}
-
-export interface CeoPaymentConfig {
-  upiId: string;
-  accountName: string;
 }
 
 export interface OrderRecord {
   orderId: string;
   listingId: string;
+  farmerId?: string;
   cropName: string;
   imageUrl: string;
   buyerUid: string;
   buyerName: string;
   buyerEmail: string;
+  buyerPhone?: string;
   farmerUid: string;
   farmerName: string;
   farmerPhone: string;
@@ -133,20 +162,19 @@ export interface OrderRecord {
   quantityKg: number;
   pricePerKg: number;
   totalPrice: number;
-  totalAmount?: number;
-  farmerNetPayout?: number;
-  ceoPlatformShare?: number;
-  farmerShare95?: number;
-  farmerUpi?: string;
-  ceoCommission5?: number;
-  ceoUpi?: string;
-  paymentStatus?: string;
+  // Server-calculated internal 95% / 5% split (pending gateway split integration)
+  farmerPayoutAmount?: number;
+  platformCommissionAmount?: number;
+  settlementStatus?: "pending_manual_settlement" | "scheduled_split" | "settled" | "refunded";
+  paymentStatus?: "pending" | "paid" | "failed" | "refunded";
   paymentUtr?: string;
-  farmerUtr?: string;
-  ceoUtr?: string;
   fulfillment: "pickup" | "delivery";
   note: string;
-  status: "reserved" | "confirmed" | "completed" | "cancelled";
+  feedbackCallOptIn?: boolean;
+  preferredLanguage?: PreferredLanguage;
+  feedbackCallStatus?: string;
+  status: "reserved" | "confirmed" | "delivered" | "completed" | "cancelled";
+  deliveredAt?: string;
   createdAt: string;
 }
 
@@ -162,49 +190,24 @@ export interface ChatMessage {
   timestamp: string;
 }
 
-export type NotificationEventType =
-  | "farmer_registered"
-  | "farmer_login"
-  | "buyer_registered"
-  | "buyer_login"
-  | "phone_link_requested"
-  | "listing_verified"
-  | "photo_rejected"
-  | "order_created"
-  | "chat_message"
-  | "agro_twin_analyzed"
-  | "farm_visit_booked"
-  | "farm_visit_updated";
-
-export type NotificationDeliveryStatus =
-  | "sent_emailjs"
-  | "queued_firestore_mail"
-  | "logged_preview"
-  | "failed";
-
-export interface AdminNotification {
-  notificationId: string;
-  eventType: NotificationEventType;
-  subject: string;
-  summary: string;
-  bodyText: string;
-  recipientEmail: string;
-  deliveryStatus: NotificationDeliveryStatus;
-  channel: string;
-  actorUid: string;
-  timestamp: string;
-}
-
-export interface EmailJsConfig {
-  serviceId: string;
-  templateId: string;
-  publicKey: string;
-}
-
-export interface CeoAlertConfig {
-  ceoMobileNumber: string;
-  webhookUrl: string;
-  browserPushEnabled: boolean;
+export interface FeedbackResponseRecord {
+  id: string;
+  orderId: string;
+  farmerId?: string;
+  farmerUid?: string;
+  buyerUid?: string;
+  cropName: string;
+  source: "voice_call" | "in_app";
+  receivedSuccessfully: boolean | null;
+  qualitySatisfied: boolean | null;
+  wasFresh: boolean | null;
+  priceReasonable: boolean | null;
+  farmerExperience: string;
+  wouldPurchaseAgain: boolean | null;
+  suggestions: string;
+  satisfactionScore: number;
+  aiSummary: string;
+  createdAt: string;
 }
 
 export interface AgroTwinZone {
@@ -268,7 +271,7 @@ export type FarmVisitPurpose =
   | "Direct Bulk Purchase"
   | "Family Farm Tour";
 
-export type FarmVisitStatus = "pending" | "approved" | "rescheduled";
+export type FarmVisitStatus = "pending" | "approved" | "rejected" | "rescheduled";
 
 export interface FarmVisitRequest {
   visitId: string;
@@ -292,15 +295,3 @@ export interface FarmVisitRequest {
   rescheduleNote?: string;
   createdAt: string;
 }
-
-export interface CustomFirebaseConfig {
-  projectId: string;
-  appId: string;
-  apiKey: string;
-  authDomain: string;
-  firestoreDatabaseId?: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-}
-
-export const CEO_EMAIL = "chitlashivateja8099@gmail.com" as const;

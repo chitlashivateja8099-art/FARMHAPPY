@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Eye,
   LogOut,
   MessageSquare,
   Phone,
   Search,
   ShieldCheck,
   ShoppingBag,
+  Star,
   Store,
   UserCheck,
 } from "lucide-react";
@@ -22,6 +24,7 @@ import type {
   ChatMessage,
   FarmerProfile,
   FarmVisitRequest,
+  FeedbackResponseRecord,
   OrderRecord,
   ProduceCategory,
   ProduceListing,
@@ -29,6 +32,7 @@ import type {
 import { formatInr, makeSafeId } from "../utils/security";
 import { FarmVisitTab } from "./FarmVisitTab";
 import { ProduceImage } from "./ProduceImage";
+import { ProductDetailsModal } from "./ProductDetailsModal";
 
 type BuyerSubTab = "marketplace" | "visits" | "orders";
 
@@ -41,6 +45,7 @@ interface CustomerModeProps {
   messages: ChatMessage[];
   agroTwins: AgroTwinReport[];
   farmVisits: FarmVisitRequest[];
+  feedbackResponses: FeedbackResponseRecord[];
   messageCounts: Record<string, number>;
   onRegisterBuyer: (buyer: BuyerProfile) => Promise<void>;
   onLogoutBuyer: () => void;
@@ -48,6 +53,7 @@ interface CustomerModeProps {
   onOpenReserve: (listing: ProduceListing) => void;
   onOpenOrders: () => void;
   onBookFarmVisit: (visit: FarmVisitRequest) => Promise<void>;
+  onSubmitFeedback: (feedback: FeedbackResponseRecord) => Promise<void>;
   onSwitchToFarmer: () => void;
 }
 
@@ -79,6 +85,7 @@ export function CustomerMode({
   messages,
   agroTwins,
   farmVisits,
+  feedbackResponses,
   messageCounts,
   onRegisterBuyer,
   onLogoutBuyer,
@@ -86,12 +93,17 @@ export function CustomerMode({
   onOpenReserve,
   onOpenOrders,
   onBookFarmVisit,
+  onSubmitFeedback,
   onSwitchToFarmer,
 }: CustomerModeProps) {
   const [activeTab, setActiveTab] = useState<BuyerSubTab>("marketplace");
   const [selectedCategory, setSelectedCategory] = useState<"All" | ProduceCategory>("All");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [detailListing, setDetailListing] = useState<ProduceListing | null>(null);
+  const [feedbackOrderId, setFeedbackOrderId] = useState<string | null>(null);
+  const [fbScore, setFbScore] = useState(90);
+  const [fbText, setFbText] = useState("");
 
   const [buyerName, setBuyerName] = useState("");
   const [buyerEmail, setBuyerEmail] = useState("");
@@ -326,36 +338,122 @@ export function CustomerMode({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {orders.map((order) => (
-                    <div
-                      key={order.orderId}
-                      className="p-3.5 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] flex items-center gap-3"
-                    >
-                      <div className="w-14 h-14 rounded-lg overflow-hidden bg-[#E0F2FE] shrink-0">
-                        <ProduceImage
-                          src={order.imageUrl}
-                          alt={order.cropName}
-                          className="w-full h-full object-cover"
-                        />
+                  {orders.map((order) => {
+                    const existingFb = feedbackResponses.find((f) => f.orderId === order.orderId);
+                    const isEditingFb = feedbackOrderId === order.orderId;
+                    return (
+                      <div
+                        key={order.orderId}
+                        className="p-3.5 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] space-y-2.5"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="w-14 h-14 rounded-lg overflow-hidden bg-[#E0F2FE] shrink-0">
+                            <ProduceImage
+                              src={order.imageUrl}
+                              alt={order.cropName}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-[11px] font-semibold text-[#0284C7] inline-flex items-center gap-1 capitalize">
+                              <CheckCircle2 className="w-3.5 h-3.5" /> {order.status} · Payment{" "}
+                              {order.paymentStatus || "paid"}
+                            </p>
+                            <h3 className="font-display text-base font-semibold text-[#0C2D48] truncate">
+                              {order.quantityKg} kg {order.cropName}
+                            </h3>
+                            <p className="text-xs text-[#335C7A] tabular-nums">
+                              {order.farmerName} ·{" "}
+                              {order.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
+                            </p>
+                          </div>
+                          <span className="text-sm font-bold text-[#0F4C81] tabular-nums shrink-0">
+                            {formatInr(order.totalPrice)}
+                          </span>
+                        </div>
+
+                        {existingFb ? (
+                          <div className="p-2.5 rounded-lg bg-white border border-[#BAE6FD] text-xs flex items-center justify-between">
+                            <span className="text-[#0C2D48]">
+                              <strong>Feedback sent:</strong> {existingFb.satisfactionScore}/100
+                            </span>
+                            <span className="text-[#0284C7] font-semibold inline-flex items-center gap-1">
+                              <Star className="w-3 h-3 fill-[#F59E0B] text-[#F59E0B]" /> Thank you!
+                            </span>
+                          </div>
+                        ) : isEditingFb ? (
+                          <div className="p-3 rounded-lg bg-white border border-[#0284C7]/35 space-y-2 text-xs">
+                            <div className="flex justify-between font-semibold text-[#0F4C81]">
+                              <span>Satisfaction Score</span>
+                              <span className="tabular-nums">{fbScore}/100</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={20}
+                              max={100}
+                              value={fbScore}
+                              onChange={(e) => setFbScore(Number(e.target.value))}
+                              className="w-full accent-[#0F4C81]"
+                            />
+                            <input
+                              type="text"
+                              value={fbText}
+                              onChange={(e) => setFbText(e.target.value)}
+                              placeholder="How was the freshness, price, and farmer experience?"
+                              className="w-full min-h-[36px] px-2.5 rounded-lg border border-[#BAE6FD]"
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await onSubmitFeedback({
+                                    id: makeSafeId("fb"),
+                                    orderId: order.orderId,
+                                    farmerId: order.farmerId,
+                                    farmerUid: order.farmerUid,
+                                    buyerUid: order.buyerUid,
+                                    cropName: order.cropName,
+                                    source: "in_app",
+                                    receivedSuccessfully: true,
+                                    qualitySatisfied: fbScore >= 70,
+                                    wasFresh: fbScore >= 70,
+                                    priceReasonable: fbScore >= 60,
+                                    farmerExperience: fbScore >= 75 ? "Great" : "Average",
+                                    wouldPurchaseAgain: fbScore >= 70,
+                                    suggestions: fbText.trim(),
+                                    satisfactionScore: fbScore,
+                                    aiSummary: fbText.trim() || `Buyer rated ${order.cropName} ${fbScore}/100 in-app.`,
+                                    createdAt: new Date().toISOString(),
+                                  });
+                                  setFeedbackOrderId(null);
+                                  setFbText("");
+                                }}
+                                className="flex-1 min-h-[34px] rounded-lg bg-[#0F4C81] text-white font-semibold cursor-pointer"
+                              >
+                                Submit Feedback
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setFeedbackOrderId(null)}
+                                className="px-3 min-h-[34px] rounded-lg border border-[#BAE6FD] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setFeedbackOrderId(order.orderId)}
+                            className="text-xs font-semibold text-[#0F4C81] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Star className="w-3.5 h-3.5 text-[#F59E0B]" />
+                            Share Order Feedback
+                          </button>
+                        )}
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-[11px] font-semibold text-[#0284C7] inline-flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Paid · #
-                          {order.orderId.slice(-5).toUpperCase()}
-                        </p>
-                        <h3 className="font-display text-base font-semibold text-[#0C2D48] truncate">
-                          {order.quantityKg} kg {order.cropName}
-                        </h3>
-                        <p className="text-xs text-[#335C7A] tabular-nums">
-                          {order.farmerName} ·{" "}
-                          {order.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
-                        </p>
-                      </div>
-                      <span className="text-sm font-bold text-[#0F4C81] tabular-nums shrink-0">
-                        {formatInr(order.totalPrice)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -540,11 +638,16 @@ export function CustomerMode({
                       key={item.listingId}
                       className="bg-white border border-[#BAE6FD] rounded-2xl overflow-hidden flex flex-col transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md hover:border-[#0284C7]/60"
                     >
-                      <div className="relative aspect-[4/3] w-full bg-[#E0F2FE] overflow-hidden shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setDetailListing(item)}
+                        className="relative aspect-[4/3] w-full bg-[#E0F2FE] overflow-hidden shrink-0 block text-left cursor-pointer group"
+                        aria-label={`View full details for ${item.cropName}`}
+                      >
                         <ProduceImage
                           src={item.imageUrl}
                           alt={`${item.cropName} from ${item.farmerName}`}
-                          className="w-full h-full object-cover"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         />
                         <div className="absolute inset-x-0 top-0 p-3 flex items-center justify-between bg-gradient-to-b from-[#0F4C81]/75 to-transparent">
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0F4C81]/95 text-[#E0F2FE] text-[11px] font-semibold">
@@ -555,7 +658,10 @@ export function CustomerMode({
                             {formatTime(item.createdAt)}
                           </span>
                         </div>
-                      </div>
+                        <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-white/95 text-[#0F4C81] text-[11px] font-bold shadow-xs inline-flex items-center gap-1">
+                          <Eye className="w-3.5 h-3.5 text-[#0284C7]" /> Details &amp; AI Info
+                        </span>
+                      </button>
 
                       <div className="p-5 flex-1 flex flex-col gap-3.5">
                         <div className="space-y-1">
@@ -566,9 +672,13 @@ export function CustomerMode({
                               {isSoldOut ? "Sold out" : `${item.quantityKg} kg left`}
                             </span>
                           </div>
-                          <h3 className="font-display text-xl font-semibold text-[#0C2D48]">
+                          <button
+                            type="button"
+                            onClick={() => setDetailListing(item)}
+                            className="font-display text-xl font-semibold text-[#0C2D48] hover:text-[#0F4C81] text-left cursor-pointer"
+                          >
                             {item.cropName}
-                          </h3>
+                          </button>
                           <div className="text-xs text-[#335C7A] space-y-0.5 pt-0.5">
                             <p className="font-medium text-[#0C2D48] flex items-center gap-1.5 flex-wrap">
                               <span>{item.farmerName}</span>
@@ -684,6 +794,14 @@ export function CustomerMode({
           </>
         )}
       </main>
+
+      <ProductDetailsModal
+        listing={detailListing}
+        onClose={() => setDetailListing(null)}
+        onOpenChat={onOpenChat}
+        onOpenReserve={onOpenReserve}
+        onBookFarmVisit={() => setActiveTab("visits")}
+      />
     </div>
   );
 }

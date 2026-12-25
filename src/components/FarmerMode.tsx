@@ -31,7 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { DEMO_FARMER_SEED } from "../data/initialListings";
-import { uploadProduceImageToStorage } from "../services/firebaseClient";
+import { uploadImageToSupabaseStorage } from "../services/supabaseClient";
 import { evaluateProduceWithAI } from "../services/geminiService";
 import type {
   AgroTwinReport,
@@ -39,6 +39,7 @@ import type {
   FarmerLiveStatus,
   FarmerProfile,
   FarmVisitRequest,
+  FeedbackResponseRecord,
   OrderRecord,
   ProduceEvaluationResult,
   ProduceListing,
@@ -69,6 +70,7 @@ interface FarmerModeProps {
   messages: ChatMessage[];
   agroTwins: AgroTwinReport[];
   farmVisits: FarmVisitRequest[];
+  feedbackResponses: FeedbackResponseRecord[];
   onRegisterFarmer: (farmer: FarmerProfile, isDemoLogin?: boolean) => Promise<void>;
   onUpdateFarmerStatus: (farmerId: string, liveStatus: FarmerLiveStatus) => void;
   onLogoutFarmer: () => void;
@@ -79,10 +81,11 @@ interface FarmerModeProps {
   onSaveAgroTwin: (report: AgroTwinReport) => Promise<void>;
   onUpdateFarmVisit: (
     visitId: string,
-    status: "approved" | "rescheduled",
+    status: "approved" | "rejected" | "rescheduled",
     rescheduleDate?: string,
     rescheduleNote?: string
   ) => Promise<void>;
+  onMarkOrderDelivered: (order: OrderRecord) => Promise<void>;
   onOpenChat: (listing: ProduceListing) => void;
   onSwitchToBuyer: () => void;
 }
@@ -101,6 +104,7 @@ export function FarmerMode({
   messages,
   agroTwins,
   farmVisits,
+  feedbackResponses,
   onRegisterFarmer,
   onUpdateFarmerStatus,
   onLogoutFarmer,
@@ -110,6 +114,7 @@ export function FarmerMode({
   onPhotoRejected,
   onSaveAgroTwin,
   onUpdateFarmVisit,
+  onMarkOrderDelivered,
   onOpenChat,
   onSwitchToBuyer,
 }: FarmerModeProps) {
@@ -446,7 +451,7 @@ export function FarmerMode({
       const finalPhoto =
         stampedUrl ||
         (await stampPhotoWithWatermark(cleanImageUrl, currentFarmer.fullName, currentFarmer.email));
-      const upload = await uploadProduceImageToStorage(currentFarmer.farmerId, finalPhoto);
+      const upload = await uploadImageToSupabaseStorage("produce-images", currentFarmer.farmerId, finalPhoto);
       const qty = Math.max(1, Number(quantityKg) || 10);
       const price = Math.max(1, Math.round(Number(finalPriceInr) || evaluation.estimated_price_suggested_inr));
 
@@ -848,13 +853,13 @@ export function FarmerMode({
                         </div>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div className="grid grid-cols-3 gap-2 pt-1">
                         <button
                           type="button"
                           onClick={() => onUpdateFarmVisit(v.visitId, "approved")}
                           className="min-h-[40px] rounded-xl bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold cursor-pointer"
                         >
-                          Approve Visit
+                          Approve
                         </button>
                         <button
                           type="button"
@@ -866,6 +871,13 @@ export function FarmerMode({
                           className="min-h-[40px] rounded-xl bg-[#FEF3C7] border border-[#D97706]/40 hover:bg-[#FDE68A] text-[#92400E] text-xs font-semibold cursor-pointer"
                         >
                           Reschedule
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onUpdateFarmVisit(v.visitId, "rejected")}
+                          className="min-h-[40px] rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/30 hover:bg-[#FEE2E2] text-[#B91C1C] text-xs font-semibold cursor-pointer"
+                        >
+                          Reject
                         </button>
                       </div>
                     )}
@@ -932,28 +944,65 @@ export function FarmerMode({
               </p>
             ) : (
               <div className="space-y-3">
-                {myOrders.map((o) => (
-                  <div
-                    key={o.orderId}
-                    className="p-3.5 rounded-xl bg-[#EBF5EC]/70 border border-[#1B5E20]/20 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-[#17261A] truncate">
-                        {o.quantityKg} kg {o.cropName}
-                      </p>
-                      <p className="text-xs text-[#506154]">
-                        Buyer: {o.buyerName} ·{" "}
-                        {o.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
-                      </p>
+                {myOrders.map((o) => {
+                  const orderFeedback = feedbackResponses.find((f) => f.orderId === o.orderId);
+                  return (
+                    <div
+                      key={o.orderId}
+                      className="p-3.5 rounded-xl bg-[#EBF5EC]/70 border border-[#1B5E20]/20 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#17261A] truncate">
+                            {o.quantityKg} kg {o.cropName}
+                          </p>
+                          <p className="text-xs text-[#506154]">
+                            Buyer: {o.buyerName} ·{" "}
+                            {o.fulfillment === "pickup" ? "Farm pickup" : "Local delivery"}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="text-sm font-bold text-[#1B5E20] tabular-nums">
+                            {formatInr(o.totalPrice)}
+                          </p>
+                          <p className="text-[10px] font-semibold uppercase text-[#1B5E20]">
+                            {o.status}
+                          </p>
+                        </div>
+                      </div>
+
+                      {o.status !== "delivered" && o.status !== "completed" && (
+                        <button
+                          type="button"
+                          onClick={() => onMarkOrderDelivered(o)}
+                          className="w-full min-h-[38px] rounded-lg bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Mark Delivered (Triggers AI Voice Feedback)
+                        </button>
+                      )}
+
+                      {o.status === "delivered" && !orderFeedback && (
+                        <p className="text-[11px] text-[#92400E] bg-[#FEF3C7] border border-[#D97706]/25 rounded-lg px-2.5 py-1.5">
+                          Delivered · Post-sale feedback status:{" "}
+                          <strong>{o.feedbackCallStatus || "scheduled"}</strong>
+                        </p>
+                      )}
+
+                      {orderFeedback && (
+                        <div className="p-2.5 rounded-lg bg-white border border-[#1B5E20]/20 text-xs space-y-1">
+                          <div className="flex justify-between font-semibold text-[#1B5E20]">
+                            <span>Customer Feedback ({orderFeedback.source === "voice_call" ? "Voice Call" : "In-App"})</span>
+                            <span className="tabular-nums">{orderFeedback.satisfactionScore}/100</span>
+                          </div>
+                          <p className="text-[#2D4432]">{orderFeedback.aiSummary}</p>
+                          {orderFeedback.suggestions && (
+                            <p className="text-[#506154] italic">“{orderFeedback.suggestions}”</p>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-sm font-bold text-[#1B5E20] tabular-nums">
-                        {formatInr(o.totalPrice)}
-                      </p>
-                      <p className="text-[10px] font-semibold text-[#1B5E20]">Paid</p>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

@@ -11,7 +11,7 @@ import {
   Smartphone,
   X,
 } from "lucide-react";
-import type { BuyerProfile, OrderRecord, ProduceListing } from "../types";
+import type { BuyerProfile, OrderRecord, PreferredLanguage, ProduceListing } from "../types";
 import { buildUpiPaymentUrl, formatInr, normalizeUpiAddress } from "../utils/security";
 import { ProduceImage } from "./ProduceImage";
 
@@ -27,6 +27,9 @@ interface ReserveModalProps {
     fulfillment: "pickup" | "delivery";
     buyerName: string;
     buyerEmail: string;
+    buyerPhone: string;
+    feedbackCallOptIn: boolean;
+    preferredLanguage: PreferredLanguage;
     note: string;
   }) => Promise<OrderRecord>;
 }
@@ -44,6 +47,9 @@ export function ReserveModal({
   const [fulfillment, setFulfillment] = useState<"pickup" | "delivery">("pickup");
   const [buyerName, setBuyerName] = useState(currentBuyer?.fullName || "");
   const [buyerEmail, setBuyerEmail] = useState(currentBuyer?.email || "");
+  const [buyerPhone, setBuyerPhone] = useState(currentBuyer?.phoneNumber || "");
+  const [feedbackCallOptIn, setFeedbackCallOptIn] = useState(true);
+  const [preferredLanguage, setPreferredLanguage] = useState<PreferredLanguage>("en-IN");
   const [note, setNote] = useState("");
   const [paymentUtr, setPaymentUtr] = useState("");
   const [qrUrl, setQrUrl] = useState("");
@@ -57,6 +63,9 @@ export function ReserveModal({
       setFulfillment("pickup");
       setBuyerName(currentBuyer?.fullName || "");
       setBuyerEmail(currentBuyer?.email || "");
+      setBuyerPhone(currentBuyer?.phoneNumber || "");
+      setFeedbackCallOptIn(currentBuyer?.feedbackCallOptIn !== false);
+      setPreferredLanguage(currentBuyer?.preferredLanguage || "en-IN");
       setNote("");
       setPaymentUtr("");
       setConfirmed(null);
@@ -120,6 +129,9 @@ export function ReserveModal({
         fulfillment,
         buyerName: buyerName.trim() || "HappyFarm Buyer",
         buyerEmail: buyerEmail.trim() || "buyer@example.com",
+        buyerPhone: buyerPhone.trim(),
+        feedbackCallOptIn,
+        preferredLanguage,
         note: note.trim(),
       });
       setConfirmed(record);
@@ -380,6 +392,49 @@ export function ReserveModal({
                   />
                 </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#506154] mb-1">
+                    Mobile Number (Order &amp; Feedback)
+                  </label>
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    value={buyerPhone}
+                    onChange={(e) => setBuyerPhone(e.target.value)}
+                    placeholder="10-digit mobile"
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#506154] mb-1">
+                    Call Language
+                  </label>
+                  <select
+                    value={preferredLanguage}
+                    onChange={(e) => setPreferredLanguage(e.target.value as PreferredLanguage)}
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-sm"
+                  >
+                    <option value="en-IN">English (India)</option>
+                    <option value="hi-IN">Hindi (हिंदी)</option>
+                    <option value="te-IN">Telugu (తెలుగు)</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-[#335C7A] bg-[#F0F9FF] border border-[#BAE6FD] rounded-xl p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={feedbackCallOptIn}
+                  onChange={(e) => setFeedbackCallOptIn(e.target.checked)}
+                  className="mt-0.5 accent-[#0F4C81]"
+                />
+                <span>
+                  Allow <strong>HappyFarm Voice Assistant</strong> (AI-assisted call) to request
+                  feedback after delivery. Recording happens only if you consent on the call.
+                </span>
+              </label>
 
               <input
                 type="text"

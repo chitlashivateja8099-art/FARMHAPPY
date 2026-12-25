@@ -121,7 +121,7 @@ export function AgroTwinPanel({
       const best = [...report.zones].sort((a, b) => b.healthScore - a.healthScore)[0];
       setSelectedZoneId(best?.zoneId || "plot-A");
       await onSaveReport(report);
-      setSaveBanner("AgroTwin Digital Twin report analyzed & saved to Firestore (agro_twins).");
+      setSaveBanner("AgroTwin Digital Twin report analyzed & saved to Supabase (agro_twins).");
     } catch (err: any) {
       setAnalysisError(err?.message || "Failed to analyze farm plot. Please retry.");
     } finally {

@@ -100,20 +100,20 @@ export function buildUpiPaymentUrl(
 }
 
 /**
- * Calculates exact 95% Farmer / 5% CEO split with zero rounding drift.
+ * Calculates exact 95% Farmer / 5% Platform commission split with zero rounding drift.
  */
 export function calculateSplitPayment(totalAmount: number): {
   totalAmount: number;
   farmerShare95: number;
-  ceoCommission5: number;
+  platformCommission5: number;
 } {
   const total = Math.max(0, Math.round(totalAmount * 100) / 100);
-  const ceo = Math.round(total * 0.05 * 100) / 100;
-  const farmer = Math.round((total - ceo) * 100) / 100;
+  const commission = Math.round(total * 0.05 * 100) / 100;
+  const farmer = Math.round((total - commission) * 100) / 100;
   return {
     totalAmount: total,
     farmerShare95: farmer,
-    ceoCommission5: ceo,
+    platformCommission5: commission,
   };
 }
 
