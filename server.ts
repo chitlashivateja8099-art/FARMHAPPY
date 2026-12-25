@@ -1,4 +1,4 @@
-import dotenv from "dotenv";
+import "./server/loadEnv.ts";
 import crypto from "crypto";
 import express from "express";
 import fs from "fs";
@@ -7,8 +7,6 @@ import { fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-// Explicitly load project root .env BEFORE initializing Gemini/Supabase/Twilio modules
-dotenv.config({ path: path.resolve(__dirname, ".env") });
 
 import {
   isEmailProviderConfigured,
@@ -23,16 +21,24 @@ import {
   mapGeminiError,
   parseInlineImageInput,
 } from "./server/geminiClient.ts";
+import {
+  getSarvamDiagnostics,
+  isSarvamConfigured,
+  logSarvamDiagnostics,
+  SarvamApiError,
+  sarvamChatCompletion,
+  sarvamChatJson,
+  sarvamSpeechToText,
+  sarvamTextToSpeech,
+  sarvamTranslate,
+  testSarvamConnectivity,
+} from "./server/sarvamClient.ts";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "./server/supabaseAdmin.ts";
 import {
-  buildConsentTwiML,
-  buildQuestionTwiML,
-  createExpiringRecordingUrl,
-  FEEDBACK_QUESTIONS,
   getVoiceAgentStatus,
-  handleTwilioRecordingCompleted,
-  schedulePostDeliveryFeedbackCall,
-  summarizeFeedbackTranscript,
+  IN_APP_FEEDBACK_QUESTIONS,
+  saveInAppVoiceFeedbackSession,
+  type SupportedFeedbackLanguage,
 } from "./server/voiceAgentService.ts";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -70,19 +76,245 @@ app.use(express.urlencoded({ extended: false }));
 
 // ---- Platform Integration Status (No Secrets Exposed) ----
 app.get("/api/system/status", (_req, res) => {
-  const diag = getGeminiEnvDiagnostics();
+  const sarvamDiag = getSarvamDiagnostics();
+  const visionDiag = getGeminiEnvDiagnostics();
   return res.json({
     supabaseServerConfigured: isSupabaseAdminConfigured(),
     emailProviderConfigured: isEmailProviderConfigured(),
-    geminiConfigured: diag.geminiKeyConfigured,
-    geminiDiagnostics: {
-      dotEnvExists: diag.dotEnvExists,
-      dotEnvLocalExists: diag.dotEnvLocalExists,
-      geminiKeyIsPlaceholder: diag.geminiKeyIsPlaceholder,
-      geminiKeyLength: diag.geminiKeyLength,
+    sarvamConfigured: sarvamDiag.configured,
+    sarvamDiagnostics: {
+      dotEnvExists: sarvamDiag.dotEnvExists,
+      keyIsPlaceholder: sarvamDiag.keyIsPlaceholder,
+      keyLength: sarvamDiag.keyLength,
+      models: sarvamDiag.models,
     },
+    // Preserved strictly for multimodal agricultural crop image grading
+    visionGradingConfigured: visionDiag.geminiKeyConfigured,
+    geminiConfigured: visionDiag.geminiKeyConfigured,
     voiceAgent: getVoiceAgentStatus(),
   });
+});
+
+// ---- Live Verification of All External Integrations (Real Connection Tests Only) ----
+app.get("/api/system/verify", async (_req, res) => {
+  const requiredTables = [
+    "profiles",
+    "farmers",
+    "buyers",
+    "products",
+    "orders",
+    "messages",
+    "farm_visits",
+    "agro_twins",
+    "notifications",
+    "transaction_logs",
+    "feedback_calls",
+    "feedback_responses",
+  ];
+  const requiredBuckets = ["produce-images", "farm-photos", "feedback-recordings"];
+
+  // 1. Supabase Live Check
+  const supabase = getSupabaseAdmin();
+  let supabaseResult: Record<string, any>;
+  if (!supabase) {
+    supabaseResult = {
+      configured: false,
+      connected: false,
+      message: "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are missing from root .env.",
+      tables: {},
+      buckets: {},
+    };
+  } else {
+    const tables: Record<string, string> = {};
+    let anyTableOk = false;
+    for (const t of requiredTables) {
+      try {
+        const { error } = await supabase.from(t).select("*", { head: true, count: "exact" }).limit(1);
+        if (error) tables[t] = error.message.slice(0, 120);
+        else {
+          tables[t] = "ok";
+          anyTableOk = true;
+        }
+      } catch (err) {
+        tables[t] = err instanceof Error ? err.message : "error";
+      }
+    }
+    const buckets: Record<string, string> = {};
+    try {
+      const { data: bucketList, error: bErr } = await supabase.storage.listBuckets();
+      if (bErr) buckets._error = bErr.message;
+      else {
+        const found = new Set((bucketList || []).map((b) => b.name));
+        for (const name of requiredBuckets) buckets[name] = found.has(name) ? "ok" : "missing";
+      }
+    } catch (err) {
+      buckets._error = err instanceof Error ? err.message : "error";
+    }
+    supabaseResult = {
+      configured: true,
+      connected: anyTableOk || Object.values(buckets).includes("ok"),
+      missingTables: requiredTables.filter((t) => tables[t] !== "ok"),
+      tables,
+      buckets,
+    };
+  }
+
+  // 2. Sarvam AI Live Check (Chat, STT, TTS, Translation)
+  const sarvamResult = await testSarvamConnectivity();
+
+  // 3. Crop Image Grading Vision Provider Check (sarvam-vision is OCR/document-only)
+  const visionDiag = getGeminiEnvDiagnostics();
+  const visionGradingResult = {
+    provider: "Gemini Vision (@google/genai)",
+    reason:
+      "Sarvam Vision (sarvam-vision) is a document/OCR layout model and not validated for agricultural freshness/defect grading. Compatible vision provider preserved strictly for crop image grading.",
+    configured: visionDiag.geminiKeyConfigured,
+    keyLength: visionDiag.geminiKeyLength,
+    note: visionDiag.geminiKeyConfigured
+      ? "Vision grading key detected."
+      : "Optional: Add GEMINI_API_KEY in root .env for live crop photo grading.",
+  };
+
+  // 4. Email (Resend) Status
+  const emailResult = {
+    configured: isEmailProviderConfigured(),
+    recipient: (process.env.ADMIN_NOTIFICATION_EMAIL || process.env.CEO_EMAIL || "chitlashivateja8099@gmail.com").trim(),
+    note: isEmailProviderConfigured()
+      ? "RESEND_API_KEY detected. Use POST /api/events/test-email to verify inbox delivery."
+      : "Add RESEND_API_KEY to root .env to enable automated email alerts.",
+  };
+
+  // 5. In-App Voice Feedback Agent (Free-tier Sarvam AI — No Paid Telephony)
+  const voiceResult = getVoiceAgentStatus();
+
+  return res.json({
+    checkedAt: new Date().toISOString(),
+    supabase: supabaseResult,
+    sarvam: sarvamResult,
+    visionGrading: visionGradingResult,
+    email: emailResult,
+    voice: voiceResult,
+  });
+});
+
+// ---- Sarvam AI: Multilingual Farmer & Buyer Assistant (sarvam-105b) ----
+app.post("/api/ai/chat", async (req, res) => {
+  try {
+    const { role, language, messages, context } = req.body ?? {};
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: "messages array is required." });
+    }
+    const langInstruction =
+      language === "te-IN"
+        ? "Always reply in clear, friendly natural Telugu (తెలుగు)."
+        : language === "hi-IN"
+          ? "Always reply in clear, friendly natural Hindi (हिंदी)."
+          : language === "en-IN"
+            ? "Always reply in clear, friendly Indian English."
+            : "Automatically detect the language used by the user (English, Hindi, Telugu, or any Indian language) and reply in that exact same language.";
+
+    const roleInstruction =
+      role === "farmer"
+        ? "You are HappyFarm's Farmer AI Assistant. Help verified Indian farmers with crop cultivation, irrigation, soil health, AgroTwin zone advice, harvest grading readiness (cotton, grains, pulses, fruits, vegetables, spices), storage, fair mandi pricing, and order support."
+        : "You are HappyFarm's Buyer AI Assistant. Help customers choose fresh agricultural produce, understand quality grades, compare prices, learn storage/culinary tips, book farm visits, and resolve order/delivery questions.";
+
+    const systemPrompt = `${roleInstruction}\n${langInstruction}\nBe honest: never fabricate lab certifications, organic status, pesticide-free guarantees, or live external market quotes you cannot verify.${
+      context ? `\n\nContext: ${String(context).slice(0, 600)}` : ""
+    }`;
+
+    const safeMessages = messages.slice(-12).map((m: any) => ({
+      role: m?.role === "assistant" ? ("assistant" as const) : ("user" as const),
+      content: String(m?.content || "").slice(0, 1500),
+    }));
+
+    const result = await sarvamChatCompletion({
+      model: "sarvam-105b",
+      temperature: 0.4,
+      messages: [{ role: "system", content: systemPrompt }, ...safeMessages],
+    });
+
+    return res.json({ reply: result.content, model: result.model });
+  } catch (err: any) {
+    const status = err instanceof SarvamApiError ? err.status : 502;
+    return res.status(status).json({
+      error: err?.message || "Sarvam AI Assistant request failed.",
+      code: err instanceof SarvamApiError ? err.code : "SARVAM_ERROR",
+    });
+  }
+});
+
+// ---- Sarvam AI: Speech-to-Text (saaras:v4) ----
+app.post("/api/ai/stt", async (req, res) => {
+  try {
+    const { audioBase64, mimeType, languageCode, mode } = req.body ?? {};
+    const result = await sarvamSpeechToText({
+      audioBase64: String(audioBase64 || ""),
+      mimeType: typeof mimeType === "string" ? mimeType : "audio/webm",
+      languageCode: typeof languageCode === "string" ? languageCode : "auto",
+      mode: mode || "transcribe",
+    });
+    return res.json(result);
+  } catch (err: any) {
+    const status = err instanceof SarvamApiError ? err.status : 502;
+    return res.status(status).json({
+      error: err?.message || "Sarvam speech recognition failed.",
+      code: err instanceof SarvamApiError ? err.code : "SARVAM_STT_ERROR",
+    });
+  }
+});
+
+// ---- Sarvam AI: Text-to-Speech (bulbul:v4-flash) ----
+app.post("/api/ai/tts", async (req, res) => {
+  try {
+    const { text, languageCode, speaker, pace } = req.body ?? {};
+    const result = await sarvamTextToSpeech({
+      text: String(text || ""),
+      languageCode: typeof languageCode === "string" ? languageCode : "en-IN",
+      speaker: typeof speaker === "string" ? speaker : undefined,
+      pace: typeof pace === "number" ? pace : 1.0,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    const status = err instanceof SarvamApiError ? err.status : 502;
+    return res.status(status).json({
+      error: err?.message || "Sarvam voice synthesis failed.",
+      code: err instanceof SarvamApiError ? err.code : "SARVAM_TTS_ERROR",
+    });
+  }
+});
+
+// ---- Sarvam AI: Translation (mayura:v1) ----
+app.post("/api/ai/translate", async (req, res) => {
+  try {
+    const { text, sourceLanguageCode, targetLanguageCode, mode } = req.body ?? {};
+    const result = await sarvamTranslate({
+      text: String(text || ""),
+      sourceLanguageCode: typeof sourceLanguageCode === "string" ? sourceLanguageCode : "auto",
+      targetLanguageCode: typeof targetLanguageCode === "string" ? targetLanguageCode : "en-IN",
+      mode: mode || "modern-colloquial",
+    });
+    return res.json(result);
+  } catch (err: any) {
+    const status = err instanceof SarvamApiError ? err.status : 502;
+    return res.status(status).json({
+      error: err?.message || "Sarvam translation failed.",
+      code: err instanceof SarvamApiError ? err.code : "SARVAM_TRANSLATE_ERROR",
+    });
+  }
+});
+
+app.post("/api/events/test-email", async (_req, res) => {
+  const result = await queueAndSendEmailNotification({
+    eventKey: `test_email:${Date.now()}`,
+    eventType: "system_test_email",
+    title: "HappyFarm Email Notification Test",
+    description: "This is a live verification email sent by HappyFarm's Resend notification service.",
+    details: {
+      Status: "Verification triggered via /api/events/test-email",
+      Environment: process.env.NODE_ENV || "development",
+    },
+  });
+  return res.status(result.status === "sent" ? 200 : 503).json(result);
 });
 
 // ---- AI Produce Evaluation (All Crops: Cotton, Grains, Pulses, Fruits, Vegetables, Spices, Leafy Greens) ----
@@ -273,13 +505,13 @@ ${contextLines}`;
   }
 });
 
-// ---- AI Product Intelligence (Detailed Fruit/Crop Information) ----
+// ---- AI Product Intelligence (Powered by Sarvam AI sarvam-105b) ----
 app.post("/api/product-intelligence", async (req, res) => {
   try {
-    if (!isGeminiConfigured()) {
+    if (!isSarvamConfigured()) {
       return res.status(503).json({
-        code: "MISSING_API_KEY",
-        error: "GEMINI_API_KEY is not configured on the server.",
+        code: "MISSING_SARVAM_API_KEY",
+        error: "SARVAM_API_KEY is not configured on the server.",
       });
     }
     const { cropName, category, grade, healthScore, location, visualSummary } = req.body ?? {};
@@ -302,7 +534,7 @@ IMPORTANT RULES:
 - For non-edible cash crops like Cotton, note culinary uses as "Not applicable (textile/fiber crop)" and describe fiber handling & storage instead.
 - If verified information is unavailable, explicitly write "Unavailable — verify directly with farmer".
 
-Return JSON with exact keys:
+Return ONLY a valid JSON object with exact keys:
 {
   "localIndianName": string,
   "scientificName": string,
@@ -321,17 +553,17 @@ Return JSON with exact keys:
   "disclaimer": string
 }`;
 
-    const { data } = await generateGeminiJson<Record<string, any>>({
+    const { data, model } = await sarvamChatJson<Record<string, any>>({
       systemInstruction:
         "You are an honest Indian agricultural scientist powering HappyFarm Product Intelligence. Never invent certifications, pesticide-free claims, or batch lab results. Respond strictly in valid JSON.",
       promptText,
       temperature: 0.2,
     });
-    return res.json(data);
+    return res.json({ ...data, model_used: model });
   } catch (err: any) {
-    const mapped = mapGeminiError(err);
-    console.error(`[product-intelligence] ${mapped.code}:`, mapped.message);
-    return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    const status = err instanceof SarvamApiError ? err.status : 502;
+    console.error(`[product-intelligence] Sarvam Error:`, err?.message);
+    return res.status(status).json({ error: err?.message || "Failed to generate product intelligence." });
   }
 });
 
@@ -516,22 +748,11 @@ app.post("/api/orders", async (req, res) => {
   }
 });
 
-// ---- Mark Order Delivered → Automatically Schedule AI Voice Feedback Call ----
+// ---- Mark Order Delivered → Ready for Free In-App AI Voice Feedback (No Paid Phone Calls) ----
 app.post("/api/orders/:orderId/deliver", async (req, res) => {
   try {
     const orderId = req.params.orderId;
-    const {
-      buyerId,
-      buyerUid,
-      farmerId,
-      farmerUid,
-      buyerName,
-      buyerPhone,
-      farmerName,
-      cropName,
-      preferredLanguage,
-      feedbackCallOptIn,
-    } = req.body ?? {};
+    const { buyerName, farmerName, cropName } = req.body ?? {};
 
     const supabase = getSupabaseAdmin();
     if (supabase) {
@@ -541,32 +762,17 @@ app.post("/api/orders/:orderId/deliver", async (req, res) => {
         .eq("order_id", orderId);
     }
 
-    const callResult = await schedulePostDeliveryFeedbackCall({
-      orderId,
-      buyerId,
-      buyerUid,
-      farmerId,
-      farmerUid,
-      buyerName: buyerName || "Valued Buyer",
-      farmerName: farmerName || "HappyFarm Farmer",
-      cropName: cropName || "Agricultural Produce",
-      buyerPhone: buyerPhone || "",
-      language: preferredLanguage || "en-IN",
-      optIn: feedbackCallOptIn !== false,
-    });
-
     await queueAndSendEmailNotification({
       eventKey: `order_delivered:${orderId}`,
       eventType: "order_delivered",
       title: `Order Delivered: ${cropName || orderId}`,
-      description: `Order ${orderId} was marked delivered. AI Voice Feedback Agent status: ${callResult.status}.`,
+      description: `Order ${orderId} was marked delivered. Buyer can now start the free in-app AI Voice Feedback session.`,
       details: {
         "Order ID": orderId,
-        "Product": cropName || "Produce",
-        "Buyer": buyerName || "Buyer",
-        "Farmer": farmerName || "Farmer",
-        "Voice Call Status": callResult.status,
-        "Voice Call Note": callResult.message,
+        Product: cropName || "Produce",
+        Buyer: buyerName || "Buyer",
+        Farmer: farmerName || "Farmer",
+        "Feedback Mode": "In-App AI Voice Feedback (Free Tier · No Telephone Call)",
       },
     });
 
@@ -574,7 +780,7 @@ app.post("/api/orders/:orderId/deliver", async (req, res) => {
       ok: true,
       orderId,
       status: "delivered",
-      feedbackCall: callResult,
+      feedbackStatus: "ready_in_app",
     });
   } catch (err: any) {
     console.error("[deliver] Error:", err?.message || err);
@@ -582,215 +788,77 @@ app.post("/api/orders/:orderId/deliver", async (req, res) => {
   }
 });
 
-// ---- Twilio Voice Webhooks (Consent-First AI Feedback Agent) ----
-app.post("/api/voice/twiml/start", (req, res) => {
-  const callId = String(req.query.callId || "");
-  const orderId = String(req.query.orderId || "");
-  const lang = String(req.query.lang || "en-IN");
-  res.type("text/xml").send(buildConsentTwiML(callId, orderId, lang));
-});
-
-app.post("/api/voice/twiml/consent", async (req, res) => {
-  const callId = String(req.query.callId || "");
-  const orderId = String(req.query.orderId || "");
-  let lang = String(req.query.lang || "en-IN");
-  const digit = String(req.body?.Digits || "").trim();
-  const speech = String(req.body?.SpeechResult || "").toLowerCase();
-
-  // Language switching shortcut
-  if (digit === "3" || speech.includes("hindi") || speech.includes("हिंदी")) {
-    lang = "hi-IN";
-    return res.type("text/xml").send(buildConsentTwiML(callId, orderId, lang));
-  }
-  if (digit === "4" || speech.includes("telugu") || speech.includes("తెలుగు")) {
-    lang = "te-IN";
-    return res.type("text/xml").send(buildConsentTwiML(callId, orderId, lang));
-  }
-
-  const consented =
-    digit === "1" ||
-    /\b(yes|yeah|sure|ok|okay|consent|agree|haan|avunu)\b/i.test(speech);
-  const declined =
-    digit === "2" ||
-    /\b(no|nope|decline|stop|don't|do not|nahi|vaddu)\b/i.test(speech);
-
-  const supabase = getSupabaseAdmin();
-  if (declined || !consented) {
-    if (supabase && callId) {
+// ---- Cancel Order & Notify ----
+app.post("/api/orders/:orderId/cancel", async (req, res) => {
+  try {
+    const orderId = req.params.orderId;
+    const { buyerName, buyerEmail, farmerName, cropName, reason, totalPrice } = req.body ?? {};
+    const supabase = getSupabaseAdmin();
+    if (supabase) {
       await supabase
-        .from("feedback_calls")
-        .update({ status: "declined_consent", recording_consent: false })
-        .eq("call_id", callId);
+        .from("orders")
+        .update({ status: "cancelled" })
+        .eq("order_id", orderId);
     }
-    return res
-      .type("text/xml")
-      .send(
-        `<?xml version="1.0" encoding="UTF-8"?><Response><Say language="${lang}">No problem at all. We respect your choice and will not record or repeat this call. Thank you for buying from HappyFarm!</Say><Hangup/></Response>`
-      );
+    const emailResult = await queueAndSendEmailNotification({
+      eventKey: `order_cancelled:${orderId}`,
+      eventType: "order_cancelled",
+      title: `Order Cancelled: ${cropName || orderId}`,
+      description: `Order ${orderId} was cancelled${reason ? `: ${reason}` : "."}`,
+      details: {
+        "Order ID": orderId,
+        Product: cropName || "Produce",
+        Buyer: `${buyerName || "Buyer"}${buyerEmail ? ` (${buyerEmail})` : ""}`,
+        Farmer: farmerName || "Farmer",
+        Reason: reason || "Cancelled by user",
+      },
+      transaction: totalPrice
+        ? { "Order Amount": `₹${Number(totalPrice).toFixed(2)}`, Status: "cancelled" }
+        : undefined,
+    });
+    return res.json({ ok: true, orderId, status: "cancelled", emailStatus: emailResult.status });
+  } catch (err: any) {
+    console.error("[cancel] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Failed to cancel order." });
   }
-
-  if (supabase && callId) {
-    await supabase
-      .from("feedback_calls")
-      .update({
-        status: "in_progress",
-        recording_consent: true,
-        consent_recorded_at: new Date().toISOString(),
-        language: lang,
-      })
-      .eq("call_id", callId);
-  }
-
-  return res.type("text/xml").send(
-    buildQuestionTwiML({
-      callId,
-      orderId,
-      questionIndex: 0,
-      language: lang,
-      enableRecordingNow: true,
-      prefixMessage: "Thank you for your consent! Let's begin with a few quick questions.",
-    })
-  );
 });
 
-app.post("/api/voice/twiml/answer", async (req, res) => {
-  const callId = String(req.query.callId || "");
-  const orderId = String(req.query.orderId || "");
-  const lang = String(req.query.lang || "en-IN");
-  const qIndex = Number(req.query.q) || 0;
-  const answer = String(req.body?.SpeechResult || "").trim();
+// ---- Free In-App AI Voice Feedback Endpoints (Sarvam AI · No Paid Telephony) ----
+app.get("/api/feedback/questions", (req, res) => {
+  const rawLang = String(req.query.lang || "en-IN");
+  const lang: SupportedFeedbackLanguage =
+    rawLang === "hi-IN" ? "hi-IN" : rawLang === "te-IN" ? "te-IN" : "en-IN";
+  return res.json({ language: lang, questions: IN_APP_FEEDBACK_QUESTIONS[lang] });
+});
 
-  const supabase = getSupabaseAdmin();
-  let updatedTranscript: Array<{ question: string; answer: string }> = [];
-  let cropName = "Agricultural Produce";
-
-  if (supabase && callId) {
-    const { data: call } = await supabase
-      .from("feedback_calls")
-      .select("transcript, crop_name, farmer_id, farmer_uid, buyer_uid, buyer_name, farmer_name")
-      .eq("call_id", callId)
-      .maybeSingle();
-
-    const prev = Array.isArray(call?.transcript) ? call.transcript : [];
-    updatedTranscript = [
-      ...prev,
-      { question: FEEDBACK_QUESTIONS[qIndex] || `Question ${qIndex + 1}`, answer: answer || "(No response)" },
-    ];
-    cropName = call?.crop_name || cropName;
-
-    const isDone = qIndex + 1 >= FEEDBACK_QUESTIONS.length;
-    await supabase
-      .from("feedback_calls")
-      .update({
-        transcript: updatedTranscript,
-        current_question_index: qIndex + 1,
-        ...(isDone ? { status: "completed", completed_at: new Date().toISOString() } : {}),
-      })
-      .eq("call_id", callId);
-
-    if (isDone) {
-      const summary = await summarizeFeedbackTranscript(updatedTranscript, cropName);
-      await supabase
-        .from("feedback_calls")
-        .update({
-          ai_summary: summary.aiSummary,
-          satisfaction_score: summary.satisfactionScore,
-        })
-        .eq("call_id", callId);
-
-      await supabase.from("feedback_responses").insert({
-        order_id: orderId,
-        call_id: callId,
-        buyer_uid: call?.buyer_uid || null,
-        farmer_id: call?.farmer_id || null,
-        farmer_uid: call?.farmer_uid || null,
-        source: "voice_call",
-        received_successfully: summary.receivedSuccessfully,
-        quality_satisfied: summary.qualitySatisfied,
-        was_fresh: summary.wasFresh,
-        price_reasonable: summary.priceReasonable,
-        farmer_experience: summary.farmerExperience,
-        would_purchase_again: summary.wouldPurchaseAgain,
-        suggestions: summary.suggestions,
-        satisfaction_score: summary.satisfactionScore,
-        ai_summary: summary.aiSummary,
-      });
+app.post("/api/feedback/voice-session", async (req, res) => {
+  try {
+    const b = req.body ?? {};
+    if (!b.orderId || !Array.isArray(b.transcript) || b.transcript.length === 0) {
+      return res.status(400).json({ error: "orderId and transcript array are required." });
     }
-  }
-
-  return res.type("text/xml").send(
-    buildQuestionTwiML({
-      callId,
-      orderId,
-      questionIndex: qIndex + 1,
+    const lang: SupportedFeedbackLanguage =
+      b.language === "hi-IN" ? "hi-IN" : b.language === "te-IN" ? "te-IN" : "en-IN";
+    const result = await saveInAppVoiceFeedbackSession({
+      orderId: String(b.orderId),
+      buyerUid: b.buyerUid || null,
+      buyerName: String(b.buyerName || "HappyFarm Buyer").slice(0, 80),
+      farmerId: b.farmerId || null,
+      farmerUid: b.farmerUid || null,
+      farmerName: String(b.farmerName || "HappyFarm Farmer").slice(0, 80),
+      cropName: String(b.cropName || "Agricultural Produce").slice(0, 80),
       language: lang,
-    })
-  );
-});
-
-app.post("/api/voice/status", async (req, res) => {
-  const callId = String(req.query.callId || "");
-  const callStatus = String(req.body?.CallStatus || "").toLowerCase();
-  const duration = Number(req.body?.CallDuration || 0);
-  const supabase = getSupabaseAdmin();
-
-  if (supabase && callId) {
-    const mapped =
-      callStatus === "completed"
-        ? "completed"
-        : callStatus === "no-answer"
-          ? "no_answer"
-          : callStatus === "busy"
-            ? "busy"
-            : callStatus === "failed" || callStatus === "canceled"
-              ? "failed"
-              : "in_progress";
-    await supabase
-      .from("feedback_calls")
-      .update({
-        status: mapped,
-        ...(duration > 0 ? { duration_seconds: duration } : {}),
-        ...(mapped === "completed" ? { completed_at: new Date().toISOString() } : {}),
-      })
-      .eq("call_id", callId);
+      transcript: b.transcript.slice(0, 12).map((t: any) => ({
+        question: String(t?.question || "").slice(0, 300),
+        answer: String(t?.answer || "").slice(0, 1000),
+      })),
+      manualRating: typeof b.manualRating === "number" ? b.manualRating : undefined,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[feedback/voice-session] Error:", err?.message || err);
+    return res.status(500).json({ error: err?.message || "Failed to save voice feedback." });
   }
-  return res.sendStatus(200);
-});
-
-app.post("/api/voice/recording", async (req, res) => {
-  const callId = String(req.query.callId || "");
-  const recordingSid = String(req.body?.RecordingSid || "");
-  const recordingUrl = String(req.body?.RecordingUrl || "");
-  const duration = Number(req.body?.RecordingDuration || 0);
-
-  if (callId && recordingSid && recordingUrl) {
-    handleTwilioRecordingCompleted({
-      callId,
-      twilioRecordingSid: recordingSid,
-      recordingUrl,
-      durationSeconds: duration,
-    }).catch((err) => console.error("[recording] Error:", err));
-  }
-  return res.sendStatus(200);
-});
-
-// Expiring signed recording link endpoint (never exposes public permanent URLs)
-app.get("/api/voice/recordings/:callId/link", async (req, res) => {
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return res.status(503).json({ error: "Supabase server client not configured." });
-
-  const { data: call } = await supabase
-    .from("feedback_calls")
-    .select("recording_storage_path, recording_consent")
-    .eq("call_id", req.params.callId)
-    .maybeSingle();
-
-  if (!call || !call.recording_consent || !call.recording_storage_path) {
-    return res.status(404).json({ error: "No consented recording found for this call." });
-  }
-  const signedUrl = await createExpiringRecordingUrl(call.recording_storage_path, 3600);
-  if (!signedUrl) return res.status(500).json({ error: "Could not create signed link." });
-  return res.json({ signedUrl, expiresInSeconds: 3600 });
 });
 
 // ---- Mobile Phone Camera Capture Relay (?mode=mobile-capture&sessionId=...) ----
@@ -871,6 +939,7 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`HappyFarm server listening on http://localhost:${PORT}`);
+    logSarvamDiagnostics();
     logGeminiDiagnostics();
   });
 }

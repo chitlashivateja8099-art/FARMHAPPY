@@ -4,15 +4,15 @@ import { safeParseJsonResponse } from "../utils/security";
 export interface SystemIntegrationStatus {
   supabaseServerConfigured: boolean;
   emailProviderConfigured: boolean;
-  geminiConfigured: boolean;
+  sarvamConfigured: boolean;
+  visionGradingConfigured: boolean;
   voiceAgent: {
     agentName: string;
+    mode: string;
+    telephoneCallsEnabled: boolean;
+    aiProvider: string;
     supportedLanguages: string[];
-    twilioConfigured: boolean;
-    geminiConfigured: boolean;
-    mobileAlertConfigured: boolean;
-    whatsappConfigured: boolean;
-    publicBaseUrl: string;
+    sarvamConfigured: boolean;
   };
 }
 
@@ -92,30 +92,67 @@ export async function submitServerOrder(order: OrderRecord & { farmerId?: string
 
 export async function triggerOrderDelivered(order: OrderRecord & { farmerId?: string }): Promise<{
   ok: boolean;
-  feedbackCall?: { status: string; callId?: string; message: string };
+  feedbackStatus?: string;
 }> {
   try {
     const resp = await fetch(`/api/orders/${encodeURIComponent(order.orderId)}/deliver`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        buyerUid: order.buyerUid,
-        farmerId: order.farmerId,
-        farmerUid: order.farmerUid,
         buyerName: order.buyerName,
-        buyerPhone: order.buyerPhone || "",
         farmerName: order.farmerName,
         cropName: order.cropName,
-        preferredLanguage: order.preferredLanguage || "en-IN",
-        feedbackCallOptIn: order.feedbackCallOptIn !== false,
       }),
     });
     const parsed = await safeParseJsonResponse<{
       ok: boolean;
-      feedbackCall?: { status: string; callId?: string; message: string };
+      feedbackStatus?: string;
     }>(resp);
     return parsed.ok && parsed.data ? parsed.data : { ok: false };
   } catch {
     return { ok: false };
+  }
+}
+
+export async function submitInAppVoiceFeedback(payload: {
+  orderId: string;
+  buyerUid?: string;
+  buyerName: string;
+  farmerId?: string;
+  farmerUid?: string;
+  farmerName: string;
+  cropName: string;
+  language: "en-IN" | "hi-IN" | "te-IN";
+  transcript: Array<{ question: string; answer: string }>;
+  manualRating?: number;
+}): Promise<{
+  ok: boolean;
+  summary?: {
+    aiSummary: string;
+    satisfactionScore: number;
+    receivedSuccessfully: boolean | null;
+    qualitySatisfied: boolean | null;
+    wasFresh: boolean | null;
+    priceReasonable: boolean | null;
+    farmerExperience: string;
+    wouldPurchaseAgain: boolean | null;
+    suggestions: string;
+    aiProviderUsed: string;
+  };
+  error?: string;
+}> {
+  try {
+    const resp = await fetch("/api/feedback/voice-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const parsed = await safeParseJsonResponse<any>(resp);
+    if (!parsed.ok || !parsed.data) {
+      return { ok: false, error: parsed.error || "Could not submit voice feedback." };
+    }
+    return parsed.data;
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
   }
 }

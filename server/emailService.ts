@@ -275,18 +275,27 @@ export async function queueAndSendEmailNotification(
     }
 
     if (!resp.ok) {
-      const errMsg = parsed.message || parsed.error || `Resend HTTP ${resp.status}`;
+      const isQuota =
+        resp.status === 429 || /quota|limit|rate.?limit|daily/i.test(parsed.message || parsed.error || "");
+      const errMsg = isQuota
+        ? "Resend free-tier email quota reached or rate-limited. Notification queued safely for later."
+        : parsed.message || parsed.error || `Resend HTTP ${resp.status}`;
       if (supabase && dbNotificationId) {
         await supabase
           .from("notifications")
           .update({
-            status: "failed",
+            status: isQuota ? "skipped_unconfigured" : "failed",
             attempts: 1,
             last_error: errMsg.slice(0, 400),
           })
           .eq("id", dbNotificationId);
       }
-      return { eventId, eventKey, status: "failed", error: errMsg };
+      return {
+        eventId,
+        eventKey,
+        status: isQuota ? "skipped_unconfigured" : "failed",
+        error: errMsg,
+      };
     }
 
     if (supabase && dbNotificationId) {

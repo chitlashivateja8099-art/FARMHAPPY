@@ -69,7 +69,7 @@ export interface ProductIntelligence {
   transportationRecommendations: string;
   visibleDefectsNote: string;
   disclaimer: string;
-  source?: "gemini_server" | "gemini_client" | "unavailable";
+  source?: "sarvam_server" | "gemini_server" | "gemini_client" | "unavailable";
 }
 
 export type FarmerLiveStatus =

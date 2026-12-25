@@ -1,12 +1,12 @@
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 
-const SUPABASE_URL = (
-  (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_SUPABASE_URL ||
-  ""
-).trim();
+const VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
+
+const SUPABASE_URL = (VITE_ENV?.VITE_SUPABASE_URL || "").trim();
 
 const SUPABASE_ANON_KEY = (
-  (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_SUPABASE_ANON_KEY ||
+  VITE_ENV?.VITE_SUPABASE_ANON_KEY ||
+  VITE_ENV?.VITE_SUPABASE_PUBLISHABLE_KEY ||
   ""
 ).trim();
 
@@ -47,6 +47,59 @@ export function getSupabaseStatus(): {
     configured: isSupabaseConfigured(),
     url: SUPABASE_URL ? SUPABASE_URL.replace(/^https?:\/\//, "").split(".")[0] : "",
   };
+}
+
+/**
+ * Performs an actual live PostgreSQL query to verify Supabase connectivity & schema.
+ * Never reports ok=true unless the real network request succeeds.
+ */
+export async function testSupabaseConnection(): Promise<{
+  ok: boolean;
+  state: "connected" | "error" | "not_configured";
+  message: string;
+  tableMissing?: boolean;
+}> {
+  if (!isSupabaseConfigured()) {
+    return {
+      ok: false,
+      state: "not_configured",
+      message: "Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to root .env",
+    };
+  }
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    return {
+      ok: false,
+      state: "error",
+      message: "Failed to initialize Supabase client.",
+    };
+  }
+  try {
+    const { error } = await supabase.from("products").select("listing_id").limit(1);
+    if (error) {
+      const msg = error.message || "Supabase query error";
+      const tableMissing = /does not exist|could not find the table|PGRST205|42P01/i.test(msg);
+      return {
+        ok: false,
+        state: "error",
+        tableMissing,
+        message: tableMissing
+          ? "Connected to project, but tables are missing — run supabase/migrations/001_initial_schema.sql in Supabase SQL Editor."
+          : msg,
+      };
+    }
+    return {
+      ok: true,
+      state: "connected",
+      message: "Connected to Supabase PostgreSQL",
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      state: "error",
+      message: err instanceof Error ? err.message : "Network error reaching Supabase",
+    };
+  }
 }
 
 export async function signInWithEmailPassword(email: string, password: string): Promise<User> {

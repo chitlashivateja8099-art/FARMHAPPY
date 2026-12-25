@@ -382,7 +382,7 @@ ${contextLines}`;
 export async function generateProductIntelligence(
   listing: ProduceListing
 ): Promise<ProductIntelligence> {
-  // 1. Try server-side Gemini endpoint first
+  // Powered by Sarvam AI (sarvam-105b) on the server via POST /api/product-intelligence
   try {
     const resp = await fetch("/api/product-intelligence", {
       method: "POST",
@@ -398,40 +398,18 @@ export async function generateProductIntelligence(
     });
     const parsed = await safeParseJsonResponse<ProductIntelligence>(resp);
     if (parsed.ok && parsed.data) {
-      return { ...parsed.data, source: "gemini_server" };
+      return { ...parsed.data, source: "sarvam_server" as ProductIntelligence["source"] };
     }
   } catch {
-    // Fall through to browser Gemini key if available
+    // Fall through to honest unavailable state
   }
 
-  // 2. Client-side Gemini fallback for static deployments
-  const clientKey = getClientGeminiApiKey();
-  if (clientKey) {
-    try {
-      const data = await callGeminiDirectJson<ProductIntelligence>(
-        clientKey,
-        "You are an honest Indian agricultural scientist. Never invent lab results, organic/pesticide-free certifications, or batch-specific test numbers. Return valid JSON only.",
-        `Generate general reference product intelligence for:
-Product: ${listing.cropName}
-Category: ${listing.category}
-Grade: ${listing.grade} (${listing.healthScore}%)
-Origin: ${listing.location}
-Observations: ${listing.visualSummary.join("; ")}
-
-Return JSON with keys: localIndianName, scientificName, nutritionalSummary, vitaminsAndMinerals (array), culinaryUses (array), storageRecommendations, recommendedStorageTemp, shelfLifeEstimate, seasonalAvailabilityIndia, growingSeason, ripenessInformation, gradeExplanation, transportationRecommendations, visibleDefectsNote, disclaimer.`
-      );
-      return { ...data, source: "gemini_client" };
-    } catch {
-      // Fall through to honest unavailable response
-    }
-  }
-
-  // 3. Honest fallback (never fabricates lab values or certifications)
+  // Honest fallback (never fabricates lab values or certifications)
   return {
     localIndianName: listing.localName || "Unavailable — verify with farmer",
-    scientificName: listing.scientificName || "Unavailable — connect Gemini AI key for lookup",
+    scientificName: listing.scientificName || "Unavailable — add SARVAM_API_KEY in root .env",
     nutritionalSummary:
-      "Verified batch-specific nutritional lab data is unavailable. Configure GEMINI_API_KEY (server) or VITE_GEMINI_API_KEY for general AI agricultural reference guidance.",
+      "Verified batch-specific nutritional lab data is unavailable. Configure SARVAM_API_KEY in the root .env file for general Sarvam AI agricultural reference guidance.",
     vitaminsAndMinerals: ["Unavailable — batch not lab-tested"],
     culinaryUses:
       listing.category === "Cash Crop / Cotton"
@@ -453,7 +431,7 @@ Return JSON with keys: localIndianName, scientificName, nutritionalSummary, vita
         ? listing.visualSummary.join(" ")
         : "No specific defect notes recorded.",
     disclaimer:
-      "AI-generated general reference estimates are unavailable until a Gemini API key is configured. No organic, pesticide-free, or laboratory certifications are claimed.",
+      "AI-generated general reference estimates are unavailable until SARVAM_API_KEY is configured on the server. No organic, pesticide-free, or laboratory certifications are claimed.",
     source: "unavailable",
   };
 }

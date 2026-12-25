@@ -1,22 +1,11 @@
-import dotenv from "dotenv";
-import path from "path";
-import { fileURLToPath } from "url";
-import { GoogleGenAI, type Part } from "@google/genai";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, "..");
-const ROOT_ENV_PATH = path.resolve(ROOT_DIR, ".env");
-const ROOT_ENV_LOCAL_PATH = path.resolve(ROOT_DIR, ".env.local");
-
-// Explicitly load root .env and .env.local regardless of current working directory
 import fs from "fs";
-if (fs.existsSync(ROOT_ENV_PATH)) {
-  dotenv.config({ path: ROOT_ENV_PATH, override: false });
-}
-if (fs.existsSync(ROOT_ENV_LOCAL_PATH)) {
-  dotenv.config({ path: ROOT_ENV_LOCAL_PATH, override: true });
-}
+import { GoogleGenAI, type Part } from "@google/genai";
+import {
+  loadRootEnv,
+  ROOT_DIR,
+  ROOT_ENV_LOCAL_PATH,
+  ROOT_ENV_PATH,
+} from "./loadEnv.ts";
 
 const PLACEHOLDER_PATTERN = /^(MY_GEMINI_API_KEY|your_.*|REPLACE_ME.*|xxx.*)$/i;
 
@@ -31,12 +20,7 @@ export const ALLOWED_IMAGE_MIMES = new Set([
 ]);
 
 export function reloadRootEnv(): void {
-  if (fs.existsSync(ROOT_ENV_PATH)) {
-    dotenv.config({ path: ROOT_ENV_PATH, override: false });
-  }
-  if (fs.existsSync(ROOT_ENV_LOCAL_PATH)) {
-    dotenv.config({ path: ROOT_ENV_LOCAL_PATH, override: true });
-  }
+  loadRootEnv();
 }
 
 export function getGeminiEnvDiagnostics() {

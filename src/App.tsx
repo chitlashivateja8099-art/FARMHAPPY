@@ -4,10 +4,11 @@ import { ChatDrawer } from "./components/ChatDrawer";
 import { CustomerMode } from "./components/CustomerMode";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FarmerMode } from "./components/FarmerMode";
-import { Header } from "./components/Header";
+import { Header, type SupabaseConnectionState } from "./components/Header";
 import { MobileCaptureView } from "./components/MobileCaptureView";
 import { OrdersDrawer } from "./components/OrdersDrawer";
 import { ReserveModal } from "./components/ReserveModal";
+import { SarvamAssistantDrawer } from "./components/SarvamAssistantDrawer";
 import {
   INITIAL_AGRO_TWINS,
   INITIAL_BUYERS,
@@ -24,6 +25,7 @@ import {
 import {
   getSupabaseClient,
   isSupabaseConfigured,
+  testSupabaseConnection,
 } from "./services/supabaseClient";
 import type {
   AgroTwinReport,
@@ -113,7 +115,8 @@ function AppContent() {
 
   const [portal, setPortal] = useState<PortalMode>("buyer");
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [supabaseLive, setSupabaseLive] = useState(false);
+  const [supabaseState, setSupabaseState] = useState<SupabaseConnectionState>("not_configured");
+  const [supabaseStatusMsg, setSupabaseStatusMsg] = useState<string>("");
 
   const [farmers, setFarmers] = useState<FarmerProfile[]>(() =>
     loadJson(KEYS.farmers, INITIAL_FARMERS)
@@ -169,36 +172,50 @@ function AppContent() {
     return () => window.clearTimeout(t);
   }, [statusToast]);
 
-  // Supabase Auth + Initial Sync + Realtime Subscriptions
+  // Supabase Auth + GENUINE Live Connection Test + Initial Sync + Realtime Subscriptions
   useEffect(() => {
-    if (mobileSessionId || !isSupabaseConfigured()) return;
+    if (mobileSessionId) return;
+    if (!isSupabaseConfigured()) {
+      setSupabaseState("not_configured");
+      setSupabaseStatusMsg("Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to root .env");
+      return;
+    }
     const supabase = getSupabaseClient();
-    if (!supabase) return;
+    if (!supabase) {
+      setSupabaseState("error");
+      setSupabaseStatusMsg("Could not initialize Supabase client.");
+      return;
+    }
 
-    setSupabaseLive(true);
+    let active = true;
+    setSupabaseState("checking");
+    testSupabaseConnection().then((res) => {
+      if (!active) return;
+      setSupabaseState(res.state);
+      setSupabaseStatusMsg(res.message);
+    });
 
     supabase.auth.getUser().then(({ data }) => {
-      setAuthUser(data.user ?? null);
+      if (active) setAuthUser(data.user ?? null);
     });
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
-      setAuthUser(session?.user ?? null);
+      if (active) setAuthUser(session?.user ?? null);
     });
 
-    // Hydrate public products & agro_twins from Supabase PostgreSQL
+    // Hydrate public products from Supabase PostgreSQL
     supabase
       .from("products")
       .select("*")
       .in("status", ["active", "sold_out"])
       .order("created_at", { ascending: false })
       .limit(60)
-      .then(({ data }) => {
-        if (data && data.length > 0) {
-          const remote = data.map(mapDbProduct);
-          setListings((prev) => {
-            const ids = new Set(remote.map((r) => r.listingId));
-            return [...remote, ...prev.filter((p) => !ids.has(p.listingId))];
-          });
-        }
+      .then(({ data, error }) => {
+        if (!active || error || !data || data.length === 0) return;
+        const remote = data.map(mapDbProduct);
+        setListings((prev) => {
+          const ids = new Set(remote.map((r) => r.listingId));
+          return [...remote, ...prev.filter((p) => !ids.has(p.listingId))];
+        });
       });
 
     // Realtime subscription for messages & products
@@ -242,6 +259,7 @@ function AppContent() {
       .subscribe();
 
     return () => {
+      active = false;
       authListener.subscription.unsubscribe();
       supabase.removeChannel(channel);
     };
@@ -649,7 +667,7 @@ function AppContent() {
 
   const handleMarkOrderDelivered = async (order: OrderRecord) => {
     const res = await triggerOrderDelivered(order);
-    const callStatus = res.feedbackCall?.status || "awaiting_credentials";
+    const fbStatus = res.feedbackStatus || "ready_in_app";
     setOrders((prev) =>
       prev.map((o) =>
         o.orderId === order.orderId
@@ -657,15 +675,13 @@ function AppContent() {
               ...o,
               status: "delivered",
               deliveredAt: new Date().toISOString(),
-              feedbackCallStatus: callStatus,
+              feedbackCallStatus: fbStatus,
             }
           : o
       )
     );
     setStatusToast(
-      callStatus === "initiated"
-        ? `Order marked delivered — HappyFarm Voice Assistant is calling ${order.buyerName}!`
-        : `Order marked delivered. Voice call status: ${callStatus}.`
+      `Order marked delivered — buyer can now start free in-app AI Voice Feedback for ${order.cropName}.`
     );
   };
 
@@ -766,7 +782,8 @@ function AppContent() {
       <Header
         portal={portal}
         onPortalChange={setPortal}
-        supabaseConnected={supabaseLive}
+        supabaseState={supabaseState}
+        supabaseStatusMessage={supabaseStatusMsg}
       />
 
       <div className="flex-1">
@@ -829,7 +846,7 @@ function AppContent() {
       <footer className="border-t border-[#E5E0D5] bg-[#FAF7F0] py-6 px-4 sm:px-6">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#506154]">
           <span>© 2026 HappyFarm · Direct From Verified Farms to Your Home</span>
-          <span>Powered by Supabase, Gemini AI &amp; HappyFarm Voice Assistant</span>
+          <span>Powered by Supabase, Sarvam AI &amp; HappyFarm Voice Assistant</span>
         </div>
       </footer>
 
@@ -855,6 +872,17 @@ function AppContent() {
       />
 
       <OrdersDrawer open={ordersOpen} orders={orders} onClose={() => setOrdersOpen(false)} />
+
+      <SarvamAssistantDrawer
+        portal={portal}
+        contextSummary={
+          portal === "farmer" && currentFarmer
+            ? `Active farmer: ${currentFarmer.fullName} from ${currentFarmer.location}.`
+            : currentBuyer
+              ? `Active buyer: ${currentBuyer.fullName}. Marketplace has ${listings.length} active listings.`
+              : `Marketplace has ${listings.length} active verified listings.`
+        }
+      />
     </div>
   );
 }

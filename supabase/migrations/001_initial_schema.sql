@@ -32,6 +32,7 @@ create table if not exists public.profiles (
   updated_at timestamptz not null default now()
 );
 
+drop trigger if exists trg_profiles_updated_at on public.profiles;
 create trigger trg_profiles_updated_at
   before update on public.profiles
   for each row execute function public.set_updated_at();
@@ -62,6 +63,7 @@ create table if not exists public.farmers (
 create index if not exists idx_farmers_owner_uid on public.farmers(owner_uid);
 create index if not exists idx_farmers_email on public.farmers(email);
 
+drop trigger if exists trg_farmers_updated_at on public.farmers;
 create trigger trg_farmers_updated_at
   before update on public.farmers
   for each row execute function public.set_updated_at();
@@ -86,6 +88,7 @@ create table if not exists public.buyers (
 create index if not exists idx_buyers_owner_uid on public.buyers(owner_uid);
 create index if not exists idx_buyers_email on public.buyers(email);
 
+drop trigger if exists trg_buyers_updated_at on public.buyers;
 create trigger trg_buyers_updated_at
   before update on public.buyers
   for each row execute function public.set_updated_at();
@@ -137,6 +140,7 @@ create index if not exists idx_products_farmer_id on public.products(farmer_id);
 create index if not exists idx_products_status on public.products(status);
 create index if not exists idx_products_category on public.products(category);
 
+drop trigger if exists trg_products_updated_at on public.products;
 create trigger trg_products_updated_at
   before update on public.products
   for each row execute function public.set_updated_at();
@@ -189,6 +193,7 @@ create index if not exists idx_orders_farmer_uid on public.orders(farmer_uid);
 create index if not exists idx_orders_farmer_id on public.orders(farmer_id);
 create index if not exists idx_orders_status on public.orders(status);
 
+drop trigger if exists trg_orders_updated_at on public.orders;
 create trigger trg_orders_updated_at
   before update on public.orders
   for each row execute function public.set_updated_at();
@@ -241,6 +246,7 @@ create table if not exists public.farm_visits (
 create index if not exists idx_farm_visits_farmer_id on public.farm_visits(farmer_id);
 create index if not exists idx_farm_visits_buyer_uid on public.farm_visits(buyer_uid);
 
+drop trigger if exists trg_farm_visits_updated_at on public.farm_visits;
 create trigger trg_farm_visits_updated_at
   before update on public.farm_visits
   for each row execute function public.set_updated_at();
@@ -272,6 +278,7 @@ create table if not exists public.agro_twins (
 
 create index if not exists idx_agro_twins_farmer_id on public.agro_twins(farmer_id);
 
+drop trigger if exists trg_agro_twins_updated_at on public.agro_twins;
 create trigger trg_agro_twins_updated_at
   before update on public.agro_twins
   for each row execute function public.set_updated_at();
@@ -303,6 +310,7 @@ create table if not exists public.notifications (
 create index if not exists idx_notifications_status on public.notifications(status);
 create index if not exists idx_notifications_event_type on public.notifications(event_type);
 
+drop trigger if exists trg_notifications_updated_at on public.notifications;
 create trigger trg_notifications_updated_at
   before update on public.notifications
   for each row execute function public.set_updated_at();
@@ -369,6 +377,7 @@ create index if not exists idx_feedback_calls_order_id on public.feedback_calls(
 create index if not exists idx_feedback_calls_status on public.feedback_calls(status);
 create index if not exists idx_feedback_calls_twilio_sid on public.feedback_calls(twilio_call_sid);
 
+drop trigger if exists trg_feedback_calls_updated_at on public.feedback_calls;
 create trigger trg_feedback_calls_updated_at
   before update on public.feedback_calls
   for each row execute function public.set_updated_at();
@@ -416,54 +425,81 @@ alter table public.feedback_calls enable row level security;
 alter table public.feedback_responses enable row level security;
 
 -- Profiles: users read/write only their own profile
+drop policy if exists "profiles_select_own" on public.profiles;
 create policy "profiles_select_own" on public.profiles for select using (auth.uid() = id);
+drop policy if exists "profiles_insert_own" on public.profiles;
 create policy "profiles_insert_own" on public.profiles for insert with check (auth.uid() = id);
+drop policy if exists "profiles_update_own" on public.profiles;
 create policy "profiles_update_own" on public.profiles for update using (auth.uid() = id);
 
 -- Farmers: public directory of verified farms (safe fields only; owners edit their own)
+drop policy if exists "farmers_public_read" on public.farmers;
 create policy "farmers_public_read" on public.farmers for select using (account_status <> 'suspended' or auth.uid() = owner_uid);
+drop policy if exists "farmers_insert_own" on public.farmers;
 create policy "farmers_insert_own" on public.farmers for insert with check (auth.uid() = owner_uid);
+drop policy if exists "farmers_update_own" on public.farmers;
 create policy "farmers_update_own" on public.farmers for update using (auth.uid() = owner_uid);
 
 -- Buyers: only owner reads/edits their buyer record
+drop policy if exists "buyers_select_own" on public.buyers;
 create policy "buyers_select_own" on public.buyers for select using (auth.uid() = owner_uid);
+drop policy if exists "buyers_insert_own" on public.buyers;
 create policy "buyers_insert_own" on public.buyers for insert with check (auth.uid() = owner_uid);
+drop policy if exists "buyers_update_own" on public.buyers;
 create policy "buyers_update_own" on public.buyers for update using (auth.uid() = owner_uid);
 
 -- Products: public read of active/sold_out listings; farmers manage only their own
+drop policy if exists "products_public_read" on public.products;
 create policy "products_public_read" on public.products for select using (status in ('active', 'sold_out') or auth.uid() = owner_uid);
+drop policy if exists "products_insert_own" on public.products;
 create policy "products_insert_own" on public.products for insert with check (auth.uid() = owner_uid);
+drop policy if exists "products_update_own" on public.products;
 create policy "products_update_own" on public.products for update using (auth.uid() = owner_uid);
+drop policy if exists "products_delete_own" on public.products;
 create policy "products_delete_own" on public.products for delete using (auth.uid() = owner_uid);
 
 -- Orders: only buyer or farmer involved in the order can read; buyer inserts; participants update status
+drop policy if exists "orders_select_participant" on public.orders;
 create policy "orders_select_participant" on public.orders for select using (auth.uid() = buyer_uid or auth.uid() = farmer_uid);
+drop policy if exists "orders_insert_buyer" on public.orders;
 create policy "orders_insert_buyer" on public.orders for insert with check (auth.uid() = buyer_uid);
+drop policy if exists "orders_update_participant" on public.orders;
 create policy "orders_update_participant" on public.orders for update using (auth.uid() = buyer_uid or auth.uid() = farmer_uid);
 
 -- Messages: only authorized participants read/insert
+drop policy if exists "messages_select_participant" on public.messages;
 create policy "messages_select_participant" on public.messages for select using (
   auth.uid() = sender_uid or auth.uid() = farmer_uid or auth.uid() = buyer_uid
 );
+drop policy if exists "messages_insert_sender" on public.messages;
 create policy "messages_insert_sender" on public.messages for insert with check (auth.uid() = sender_uid);
 
 -- Farm visits: only buyer or farmer involved can read/update; buyer inserts
+drop policy if exists "farm_visits_select_participant" on public.farm_visits;
 create policy "farm_visits_select_participant" on public.farm_visits for select using (
   auth.uid() = buyer_uid or auth.uid() = farmer_uid
 );
+drop policy if exists "farm_visits_insert_buyer" on public.farm_visits;
 create policy "farm_visits_insert_buyer" on public.farm_visits for insert with check (auth.uid() = buyer_uid);
+drop policy if exists "farm_visits_update_participant" on public.farm_visits;
 create policy "farm_visits_update_participant" on public.farm_visits for update using (
   auth.uid() = buyer_uid or auth.uid() = farmer_uid
 );
 
 -- Agro twins: public read for buyer farm visit transparency; farmer manages own
+drop policy if exists "agro_twins_public_read" on public.agro_twins;
 create policy "agro_twins_public_read" on public.agro_twins for select using (true);
+drop policy if exists "agro_twins_insert_own" on public.agro_twins;
 create policy "agro_twins_insert_own" on public.agro_twins for insert with check (auth.uid() = owner_uid);
+drop policy if exists "agro_twins_update_own" on public.agro_twins;
 create policy "agro_twins_update_own" on public.agro_twins for update using (auth.uid() = owner_uid);
+drop policy if exists "agro_twins_delete_own" on public.agro_twins;
 create policy "agro_twins_delete_own" on public.agro_twins for delete using (auth.uid() = owner_uid);
 
 -- Notifications & Transaction logs: server service-role only (no direct public client read/write)
+drop policy if exists "notifications_no_client_access" on public.notifications;
 create policy "notifications_no_client_access" on public.notifications for all using (false);
+drop policy if exists "transaction_logs_participant_read" on public.transaction_logs;
 create policy "transaction_logs_participant_read" on public.transaction_logs for select using (
   exists (
     select 1 from public.orders o
@@ -473,12 +509,15 @@ create policy "transaction_logs_participant_read" on public.transaction_logs for
 );
 
 -- Feedback calls: buyer sees own call status; NO public recording path access
+drop policy if exists "feedback_calls_buyer_select" on public.feedback_calls;
 create policy "feedback_calls_buyer_select" on public.feedback_calls for select using (auth.uid() = buyer_uid);
 
 -- Feedback responses: farmer & buyer on that order can view safe structured feedback (no recordings)
+drop policy if exists "feedback_responses_participant_read" on public.feedback_responses;
 create policy "feedback_responses_participant_read" on public.feedback_responses for select using (
   auth.uid() = buyer_uid or auth.uid() = farmer_uid
 );
+drop policy if exists "feedback_responses_buyer_insert" on public.feedback_responses;
 create policy "feedback_responses_buyer_insert" on public.feedback_responses for insert with check (
   auth.uid() = buyer_uid
 );
@@ -494,13 +533,18 @@ values
 on conflict (id) do nothing;
 
 -- Public read for produce-images and farm-photos; authenticated upload only
+drop policy if exists "produce_images_read" on storage.objects;
 create policy "produce_images_read" on storage.objects for select using (bucket_id = 'produce-images');
+drop policy if exists "produce_images_upload" on storage.objects;
 create policy "produce_images_upload" on storage.objects for insert with check (bucket_id = 'produce-images' and auth.role() = 'authenticated');
 
+drop policy if exists "farm_photos_read" on storage.objects;
 create policy "farm_photos_read" on storage.objects for select using (bucket_id = 'farm-photos');
+drop policy if exists "farm_photos_upload" on storage.objects;
 create policy "farm_photos_upload" on storage.objects for insert with check (bucket_id = 'farm-photos' and auth.role() = 'authenticated');
 
 -- feedback-recordings is strictly PRIVATE (accessed only via server signed expiring URLs)
+drop policy if exists "feedback_recordings_deny_public" on storage.objects;
 create policy "feedback_recordings_deny_public" on storage.objects for select using (bucket_id = 'feedback-recordings' and false);
 
 -- ============================================================

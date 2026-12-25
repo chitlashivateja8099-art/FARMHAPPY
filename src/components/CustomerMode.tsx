@@ -9,6 +9,7 @@ import {
   Eye,
   LogOut,
   MessageSquare,
+  Mic,
   Phone,
   Search,
   ShieldCheck,
@@ -33,6 +34,7 @@ import { formatInr, makeSafeId } from "../utils/security";
 import { FarmVisitTab } from "./FarmVisitTab";
 import { ProduceImage } from "./ProduceImage";
 import { ProductDetailsModal } from "./ProductDetailsModal";
+import { VoiceFeedbackModal } from "./VoiceFeedbackModal";
 
 type BuyerSubTab = "marketplace" | "visits" | "orders";
 
@@ -101,6 +103,7 @@ export function CustomerMode({
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detailListing, setDetailListing] = useState<ProduceListing | null>(null);
+  const [voiceFeedbackOrder, setVoiceFeedbackOrder] = useState<OrderRecord | null>(null);
   const [feedbackOrderId, setFeedbackOrderId] = useState<string | null>(null);
   const [fbScore, setFbScore] = useState(90);
   const [fbText, setFbText] = useState("");
@@ -442,14 +445,29 @@ export function CustomerMode({
                             </div>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => setFeedbackOrderId(order.orderId)}
-                            className="text-xs font-semibold text-[#0F4C81] hover:underline inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Star className="w-3.5 h-3.5 text-[#F59E0B]" />
-                            Share Order Feedback
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {order.status === "delivered" && (
+                              <div className="w-full p-2.5 rounded-lg bg-[#E0F2FE] border border-[#0284C7]/35 text-[11px] text-[#0F4C81] font-medium">
+                                Order delivered! Share your experience using our free in-app AI Voice Feedback assistant.
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setVoiceFeedbackOrder(order)}
+                              className="px-3 min-h-[34px] rounded-lg bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Mic className="w-3.5 h-3.5 text-[#38BDF8]" />
+                              Start AI Voice Feedback
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFeedbackOrderId(order.orderId)}
+                              className="px-2.5 min-h-[34px] rounded-lg border border-[#BAE6FD] bg-white text-xs font-semibold text-[#0F4C81] hover:bg-[#F0F9FF] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Star className="w-3.5 h-3.5 text-[#F59E0B]" />
+                              Quick Rating
+                            </button>
+                          </div>
                         )}
                       </div>
                     );
@@ -801,6 +819,14 @@ export function CustomerMode({
         onOpenChat={onOpenChat}
         onOpenReserve={onOpenReserve}
         onBookFarmVisit={() => setActiveTab("visits")}
+      />
+
+      <VoiceFeedbackModal
+        order={voiceFeedbackOrder}
+        onClose={() => setVoiceFeedbackOrder(null)}
+        onFeedbackSaved={(fb) => {
+          onSubmitFeedback(fb);
+        }}
       />
     </div>
   );

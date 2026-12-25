@@ -352,7 +352,7 @@ export function ProductDetailsModal({
                 </span>
               ) : (
                 <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#FEF3C7] text-[#92400E]">
-                  {intel?.source === "unavailable" ? "Connect Gemini Key" : "AI-Generated Reference Estimate"}
+                  {intel?.source === "unavailable" ? "Connect Sarvam AI Key" : "Sarvam AI Reference Estimate"}
                 </span>
               )}
             </div>

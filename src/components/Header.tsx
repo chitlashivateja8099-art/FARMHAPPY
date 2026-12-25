@@ -1,16 +1,20 @@
 import { Leaf } from "lucide-react";
 import type { PortalMode } from "../types";
 
+export type SupabaseConnectionState = "connected" | "error" | "not_configured" | "checking";
+
 interface HeaderProps {
   portal: PortalMode;
   onPortalChange: (portal: PortalMode) => void;
-  supabaseConnected: boolean;
+  supabaseState: SupabaseConnectionState;
+  supabaseStatusMessage?: string;
 }
 
 export function Header({
   portal,
   onPortalChange,
-  supabaseConnected,
+  supabaseState,
+  supabaseStatusMessage,
 }: HeaderProps) {
   const isBuyer = portal === "buyer";
 
@@ -21,6 +25,24 @@ export function Header({
   const badgeBg = isBuyer
     ? "bg-[#0EA5E9] text-[#082F49]"
     : "bg-[#F59E0B] text-[#17261A]";
+
+  const statusDot =
+    supabaseState === "connected"
+      ? "bg-emerald-400"
+      : supabaseState === "error"
+        ? "bg-red-400"
+        : supabaseState === "checking"
+          ? "bg-sky-300 animate-pulse"
+          : "bg-amber-300";
+
+  const statusLabel =
+    supabaseState === "connected"
+      ? "Supabase Connected"
+      : supabaseState === "error"
+        ? "Supabase Error"
+        : supabaseState === "checking"
+          ? "Checking DB…"
+          : "DB Not Configured";
 
   return (
     <header className={headerClasses}>
@@ -77,14 +99,13 @@ export function Header({
           </button>
         </nav>
 
-        {/* Subtle Cloud Sync Indicator */}
-        <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-medium text-white/90 shrink-0">
-          <span
-            className={`w-2 h-2 rounded-full ${
-              supabaseConnected ? "bg-emerald-400" : "bg-amber-300"
-            }`}
-          />
-          <span>{supabaseConnected ? "Supabase Live" : "Local Preview"}</span>
+        {/* Genuine Live Database Connection Indicator */}
+        <div
+          title={supabaseStatusMessage || statusLabel}
+          className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-medium text-white/90 shrink-0"
+        >
+          <span className={`w-2 h-2 rounded-full ${statusDot}`} />
+          <span>{statusLabel}</span>
         </div>
       </div>
     </header>

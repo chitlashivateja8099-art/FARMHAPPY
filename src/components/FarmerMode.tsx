@@ -977,14 +977,13 @@ export function FarmerMode({
                           onClick={() => onMarkOrderDelivered(o)}
                           className="w-full min-h-[38px] rounded-lg bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold cursor-pointer"
                         >
-                          Mark Delivered (Triggers AI Voice Feedback)
+                          Mark Delivered (Enable In-App Feedback)
                         </button>
                       )}
 
                       {o.status === "delivered" && !orderFeedback && (
                         <p className="text-[11px] text-[#92400E] bg-[#FEF3C7] border border-[#D97706]/25 rounded-lg px-2.5 py-1.5">
-                          Delivered · Post-sale feedback status:{" "}
-                          <strong>{o.feedbackCallStatus || "scheduled"}</strong>
+                          Delivered · In-app AI voice feedback prompt is now available to the buyer.
                         </p>
                       )}
 

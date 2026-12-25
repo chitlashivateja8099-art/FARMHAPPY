@@ -396,7 +396,7 @@ export function ReserveModal({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[#506154] mb-1">
-                    Mobile Number (Order &amp; Feedback)
+                    Mobile Number (Order Updates)
                   </label>
                   <input
                     type="tel"
@@ -409,7 +409,7 @@ export function ReserveModal({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#506154] mb-1">
-                    Call Language
+                    Feedback Language
                   </label>
                   <select
                     value={preferredLanguage}
@@ -431,8 +431,8 @@ export function ReserveModal({
                   className="mt-0.5 accent-[#0F4C81]"
                 />
                 <span>
-                  Allow <strong>HappyFarm Voice Assistant</strong> (AI-assisted call) to request
-                  feedback after delivery. Recording happens only if you consent on the call.
+                  Show an in-app <strong>AI Voice Feedback</strong> prompt after delivery (free,
+                  in-browser — no automatic phone calls).
                 </span>
               </label>
 

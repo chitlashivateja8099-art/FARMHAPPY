@@ -1,12 +1,20 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-
-const SUPABASE_URL = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
-const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+import { loadRootEnv } from "./loadEnv.ts";
 
 let cachedAdmin: SupabaseClient | null = null;
+let cachedKey = "";
+
+function readSupabaseAdminCreds(): { url: string; serviceRoleKey: string } {
+  loadRootEnv();
+  return {
+    url: (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim(),
+    serviceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim(),
+  };
+}
 
 export function isSupabaseAdminConfigured(): boolean {
-  return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+  const { url, serviceRoleKey } = readSupabaseAdminCreds();
+  return Boolean(url && serviceRoleKey);
 }
 
 /**
@@ -14,14 +22,17 @@ export function isSupabaseAdminConfigured(): boolean {
  * NEVER import this file in frontend src/ code!
  */
 export function getSupabaseAdmin(): SupabaseClient | null {
-  if (!isSupabaseAdminConfigured()) return null;
-  if (!cachedAdmin) {
-    cachedAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+  const { url, serviceRoleKey } = readSupabaseAdminCreds();
+  if (!url || !serviceRoleKey) return null;
+  const key = `${url}::${serviceRoleKey.length}`;
+  if (!cachedAdmin || cachedKey !== key) {
+    cachedAdmin = createClient(url, serviceRoleKey, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
       },
     });
+    cachedKey = key;
   }
   return cachedAdmin;
 }
