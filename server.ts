@@ -17,7 +17,9 @@ import {
 } from "./server/emailService.ts";
 import {
   generateGeminiJson,
+  getGeminiEnvDiagnostics,
   isGeminiConfigured,
+  logGeminiDiagnostics,
   mapGeminiError,
   parseInlineImageInput,
 } from "./server/geminiClient.ts";
@@ -68,10 +70,17 @@ app.use(express.urlencoded({ extended: false }));
 
 // ---- Platform Integration Status (No Secrets Exposed) ----
 app.get("/api/system/status", (_req, res) => {
+  const diag = getGeminiEnvDiagnostics();
   return res.json({
     supabaseServerConfigured: isSupabaseAdminConfigured(),
     emailProviderConfigured: isEmailProviderConfigured(),
-    geminiConfigured: isGeminiConfigured(),
+    geminiConfigured: diag.geminiKeyConfigured,
+    geminiDiagnostics: {
+      dotEnvExists: diag.dotEnvExists,
+      dotEnvLocalExists: diag.dotEnvLocalExists,
+      geminiKeyIsPlaceholder: diag.geminiKeyIsPlaceholder,
+      geminiKeyLength: diag.geminiKeyLength,
+    },
     voiceAgent: getVoiceAgentStatus(),
   });
 });
@@ -862,6 +871,7 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`HappyFarm server listening on http://localhost:${PORT}`);
+    logGeminiDiagnostics();
   });
 }
 

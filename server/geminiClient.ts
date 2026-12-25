@@ -5,10 +5,18 @@ import { GoogleGenAI, type Part } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ROOT_ENV_PATH = path.resolve(__dirname, "..", ".env");
+const ROOT_DIR = path.resolve(__dirname, "..");
+const ROOT_ENV_PATH = path.resolve(ROOT_DIR, ".env");
+const ROOT_ENV_LOCAL_PATH = path.resolve(ROOT_DIR, ".env.local");
 
-// Explicitly load root .env regardless of current working directory
-dotenv.config({ path: ROOT_ENV_PATH });
+// Explicitly load root .env and .env.local regardless of current working directory
+import fs from "fs";
+if (fs.existsSync(ROOT_ENV_PATH)) {
+  dotenv.config({ path: ROOT_ENV_PATH, override: false });
+}
+if (fs.existsSync(ROOT_ENV_LOCAL_PATH)) {
+  dotenv.config({ path: ROOT_ENV_LOCAL_PATH, override: true });
+}
 
 const PLACEHOLDER_PATTERN = /^(MY_GEMINI_API_KEY|your_.*|REPLACE_ME.*|xxx.*)$/i;
 
@@ -23,7 +31,54 @@ export const ALLOWED_IMAGE_MIMES = new Set([
 ]);
 
 export function reloadRootEnv(): void {
-  dotenv.config({ path: ROOT_ENV_PATH, override: false });
+  if (fs.existsSync(ROOT_ENV_PATH)) {
+    dotenv.config({ path: ROOT_ENV_PATH, override: false });
+  }
+  if (fs.existsSync(ROOT_ENV_LOCAL_PATH)) {
+    dotenv.config({ path: ROOT_ENV_LOCAL_PATH, override: true });
+  }
+}
+
+export function getGeminiEnvDiagnostics() {
+  reloadRootEnv();
+  const rawGemini = (process.env.GEMINI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
+  const isPlaceholder = Boolean(rawGemini && PLACEHOLDER_PATTERN.test(rawGemini));
+  const validGemini = Boolean(rawGemini && !isPlaceholder);
+  const viteGeminiSet = Boolean((process.env.VITE_GEMINI_API_KEY || "").trim());
+  const googleApiSet = Boolean((process.env.GOOGLE_API_KEY || "").trim());
+
+  return {
+    rootDir: ROOT_DIR,
+    dotEnvExists: fs.existsSync(ROOT_ENV_PATH),
+    dotEnvLocalExists: fs.existsSync(ROOT_ENV_LOCAL_PATH),
+    geminiKeyConfigured: validGemini,
+    geminiKeyLength: validGemini ? rawGemini.length : 0,
+    geminiKeyIsPlaceholder: isPlaceholder,
+    viteGeminiKeySet: viteGeminiSet,
+    googleApiKeySet: googleApiSet,
+  };
+}
+
+export function logGeminiDiagnostics(): void {
+  const d = getGeminiEnvDiagnostics();
+  console.log("[HappyFarm][Gemini Diagnostics]");
+  console.log(`  Root directory : ${d.rootDir}`);
+  console.log(`  .env exists    : ${d.dotEnvExists}`);
+  console.log(`  .env.local     : ${d.dotEnvLocalExists}`);
+  console.log(
+    `  GEMINI_API_KEY : ${
+      d.geminiKeyConfigured
+        ? `SET (length=${d.geminiKeyLength})`
+        : d.geminiKeyIsPlaceholder
+          ? "PLACEHOLDER (replace with real key)"
+          : "MISSING"
+    }`
+  );
+  if (!d.geminiKeyConfigured && (d.viteGeminiKeySet || d.googleApiKeySet)) {
+    console.warn(
+      "  NOTE: Detected VITE_GEMINI_API_KEY or GOOGLE_API_KEY, but server endpoints read GEMINI_API_KEY."
+    );
+  }
 }
 
 export function getGeminiApiKey(): string {
