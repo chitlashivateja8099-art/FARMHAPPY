@@ -12,15 +12,14 @@ export const ROOT_ENV_LOCAL_PATH = path.resolve(ROOT_DIR, ".env.local");
 
 /**
  * Loads root .env and .env.local relative to the project root (not process.cwd()).
- * Safe to call repeatedly; .env.local overrides .env without clobbering real shell env vars
- * unless override is explicitly requested.
+ * Uses quiet: true so repeated diagnostic reads don't spam dotenv tips.
  */
-export function loadRootEnv(): void {
+export function loadRootEnv(override = false): void {
   if (fs.existsSync(ROOT_ENV_PATH)) {
-    dotenv.config({ path: ROOT_ENV_PATH, override: false });
+    dotenv.config({ path: ROOT_ENV_PATH, override, quiet: true });
   }
   if (fs.existsSync(ROOT_ENV_LOCAL_PATH)) {
-    dotenv.config({ path: ROOT_ENV_LOCAL_PATH, override: true });
+    dotenv.config({ path: ROOT_ENV_LOCAL_PATH, override: true, quiet: true });
   }
 }
 

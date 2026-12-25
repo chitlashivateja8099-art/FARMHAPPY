@@ -100,7 +100,7 @@ async function callGeminiDirectJson<T>(
   }
   parts.push({ text: promptText });
 
-  const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
+  const models = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-flash-latest"];
   let lastError = "Unable to reach Gemini Vision API.";
 
   for (const model of models) {

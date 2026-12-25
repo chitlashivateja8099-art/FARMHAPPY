@@ -9,7 +9,7 @@ import {
 
 const PLACEHOLDER_PATTERN = /^(MY_GEMINI_API_KEY|your_.*|REPLACE_ME.*|xxx.*)$/i;
 
-const PREFERRED_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"] as const;
+const PREFERRED_MODELS = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-flash-latest"] as const;
 
 export const ALLOWED_IMAGE_MIMES = new Set([
   "image/jpeg",
@@ -263,8 +263,11 @@ export async function generateGeminiJson<T>(options: {
       lastError = err;
       const statusNum = Number(err?.status || err?.statusCode || 0);
       const msg = String(err?.message || "");
-      const isModelNotFound = statusNum === 404 || /not.?found|model .* is not supported/i.test(msg);
-      if (isModelNotFound && model !== PREFERRED_MODELS[PREFERRED_MODELS.length - 1]) {
+      const isModelUnavailable =
+        statusNum === 404 ||
+        statusNum === 503 ||
+        /not.?found|model .* is not supported|high demand|UNAVAILABLE/i.test(msg);
+      if (isModelUnavailable && model !== PREFERRED_MODELS[PREFERRED_MODELS.length - 1]) {
         continue;
       }
       if (err instanceof SyntaxError) {
