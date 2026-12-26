@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { User } from "@supabase/supabase-js";
 import QRCode from "qrcode";
 import {
   AlertTriangle,
@@ -31,7 +32,13 @@ import {
   X,
 } from "lucide-react";
 import { DEMO_FARMER_SEED } from "../data/initialListings";
-import { uploadImageToSupabaseStorage } from "../services/supabaseClient";
+import {
+  isSupabaseConfigured,
+  signInWithEmailPassword,
+  signInWithGoogleOAuth,
+  signUpWithEmailPassword,
+  uploadImageToSupabaseStorage,
+} from "../services/supabaseClient";
 import { evaluateProduceWithAI } from "../services/geminiService";
 import type {
   AgroTwinReport,
@@ -64,6 +71,7 @@ type FarmerSubTab = "sell" | "agrotwin" | "visits" | "chats";
 
 interface FarmerModeProps {
   currentFarmer: FarmerProfile | null;
+  authUser: User | null;
   authUid: string;
   listings: ProduceListing[];
   orders: OrderRecord[];
@@ -73,10 +81,12 @@ interface FarmerModeProps {
   feedbackResponses: FeedbackResponseRecord[];
   onRegisterFarmer: (farmer: FarmerProfile, isDemoLogin?: boolean) => Promise<void>;
   onUpdateFarmerStatus: (farmerId: string, liveStatus: FarmerLiveStatus) => void;
-  onLogoutFarmer: () => void;
+  onLogoutFarmer: () => void | Promise<void>;
   onPhoneLinkRequested: (farmer: FarmerProfile, captureUrl: string) => Promise<void>;
-  onPublishListing: (listing: ProduceListing) => Promise<void>;
-  onDeleteListing: (listingId: string) => void;
+  onPublishListing: (
+    listing: ProduceListing
+  ) => Promise<{ ok: boolean; error?: string; listing?: ProduceListing }>;
+  onDeleteListing: (listingId: string) => Promise<{ ok: boolean; error?: string }>;
   onPhotoRejected: (farmer: FarmerProfile, reason: string) => Promise<void>;
   onSaveAgroTwin: (report: AgroTwinReport) => Promise<void>;
   onUpdateFarmVisit: (
@@ -98,6 +108,7 @@ const SOFT_LIGHTING_TIP =
 
 export function FarmerMode({
   currentFarmer,
+  authUser,
   authUid,
   listings,
   orders,
@@ -123,13 +134,16 @@ export function FarmerMode({
   const [rescheduleDate, setRescheduleDate] = useState("");
   const [rescheduleNote, setRescheduleNote] = useState("");
 
-  // Registration state
+  // Real Supabase Authentication & Registration state
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signup");
   const [regName, setRegName] = useState("");
   const [regEmail, setRegEmail] = useState("");
+  const [regPassword, setRegPassword] = useState("");
   const [regPhone, setRegPhone] = useState("");
   const [regAadhaar, setRegAadhaar] = useState("");
   const [regLocation, setRegLocation] = useState("");
   const [regError, setRegError] = useState<string | null>(null);
+  const [regNotice, setRegNotice] = useState<string | null>(null);
   const [regLoading, setRegLoading] = useState(false);
 
   // Camera & upload state
@@ -284,9 +298,49 @@ export function FarmerMode({
     await onPhoneLinkRequested(currentFarmer, captureUrl);
   };
 
+  const handleSignInSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegError(null);
+    setRegNotice(null);
+
+    const email = regEmail.trim().toLowerCase();
+    if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
+    if (regPassword.length < 6) return setRegError("Please enter your password (min 6 characters).");
+
+    setRegLoading(true);
+    try {
+      const user = await signInWithEmailPassword(email, regPassword);
+      const meta = (user.user_metadata || {}) as Record<string, any>;
+      const farmer: FarmerProfile = {
+        farmerId: user.id,
+        ownerUid: user.id,
+        fullName: meta.full_name || email.split("@")[0],
+        email: user.email || email,
+        phoneNumber: meta.phone_number || "",
+        aadhaarMasked: meta.aadhaar_masked || "XXXX-XXXX-0000",
+        aadhaarHash: "",
+        location: meta.location || "India",
+        verified: true,
+        accountStatus: "verified",
+        liveStatus: "Online Now",
+        blurryRejections: 0,
+        lastSeen: new Date().toISOString(),
+        createdAt: user.created_at || new Date().toISOString(),
+      };
+      setRegPassword("");
+      await onRegisterFarmer(farmer, true);
+      setFarmLocation(farmer.location);
+    } catch (err: any) {
+      setRegError(err?.message || "Unable to sign in. Check your email and password.");
+    } finally {
+      setRegLoading(false);
+    }
+  };
+
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegError(null);
+    setRegNotice(null);
 
     const name = regName.trim();
     const email = regEmail.trim().toLowerCase();
@@ -296,6 +350,7 @@ export function FarmerMode({
 
     if (name.length < 2) return setRegError("Please enter your full name.");
     if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
+    if (regPassword.length < 6) return setRegError("Please choose a password with at least 6 characters.");
     if (!isValidIndianPhone(phone)) return setRegError("Please enter a valid 10-digit mobile number.");
     if (!isValidAadhaar(aadhaar)) return setRegError("Please enter a valid 12-digit Aadhaar number.");
 
@@ -303,9 +358,26 @@ export function FarmerMode({
     try {
       const aadhaarMasked = maskAadhaar(aadhaar);
       const aadhaarHash = await sha256Hex(aadhaar);
+      const signedUpUser = await signUpWithEmailPassword(email, regPassword, {
+        full_name: name,
+        role: "farmer",
+        phone_number: phone,
+      });
+
+      setRegAadhaar("");
+      setRegPassword("");
+
+      if (!signedUpUser) {
+        setRegNotice(
+          "Account created! Check your email to confirm your address, then switch to Sign In to publish produce."
+        );
+        setAuthMode("signin");
+        return;
+      }
+
       const farmer: FarmerProfile = {
-        farmerId: makeSafeId("farmer"),
-        ownerUid: authUid,
+        farmerId: signedUpUser.id,
+        ownerUid: signedUpUser.id,
         fullName: name,
         email,
         phoneNumber: phone,
@@ -319,11 +391,22 @@ export function FarmerMode({
         lastSeen: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
-      setRegAadhaar("");
       await onRegisterFarmer(farmer, false);
       setFarmLocation(location);
+    } catch (err: any) {
+      setRegError(err?.message || "Could not create farmer account.");
     } finally {
       setRegLoading(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setRegError(null);
+    setRegNotice(null);
+    try {
+      await signInWithGoogleOAuth();
+    } catch (err: any) {
+      setRegError(err?.message || "Google sign-in failed. Ensure Google OAuth is enabled in Supabase Auth.");
     }
   };
 
@@ -333,7 +416,7 @@ export function FarmerMode({
       await onRegisterFarmer(
         {
           ...DEMO_FARMER_SEED,
-          ownerUid: authUid,
+          ownerUid: authUser?.id || "demo-preview-only",
           liveStatus: "Online Now",
           lastSeen: new Date().toISOString(),
         },
@@ -446,24 +529,63 @@ export function FarmerMode({
     if (!evaluation || !evaluation.is_clear || !evaluation.is_sellable || !cleanImageUrl || !currentFarmer) {
       return;
     }
+    setEvalError(null);
+    setPublishedBanner(null);
+
+    if (!authUser) {
+      setEvalError(
+        "Please sign in with a real Supabase farmer account (email/password or Google) before publishing to the live shared marketplace. Demo preview cannot upload products."
+      );
+      return;
+    }
+
+    const cropName = (finalCropName.trim() || evaluation.crop_name || "").trim();
+    const qty = Number(quantityKg);
+    const price = Math.round(Number(finalPriceInr) || evaluation.estimated_price_suggested_inr || 0);
+
+    if (cropName.length < 2) {
+      setEvalError("Please enter a valid crop name before publishing.");
+      return;
+    }
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setEvalError("Please enter a valid quantity greater than 0 kg.");
+      return;
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      setEvalError("Please enter a valid selling price greater than ₹0/kg.");
+      return;
+    }
+
     setIsPublishing(true);
     try {
       const finalPhoto =
         stampedUrl ||
         (await stampPhotoWithWatermark(cleanImageUrl, currentFarmer.fullName, currentFarmer.email));
-      const upload = await uploadImageToSupabaseStorage("produce-images", currentFarmer.farmerId, finalPhoto);
-      const qty = Math.max(1, Number(quantityKg) || 10);
-      const price = Math.max(1, Math.round(Number(finalPriceInr) || evaluation.estimated_price_suggested_inr));
+
+      // Strict permanent upload to Supabase Storage — NEVER fall back to base64/blob URLs
+      const upload = await uploadImageToSupabaseStorage(
+        "produce-images",
+        authUser.id,
+        finalPhoto,
+        { requireSupabaseUpload: true }
+      );
+      if (!upload.storedInSupabase || !upload.url || !/^https?:\/\//i.test(upload.url)) {
+        setEvalError(
+          upload.error ||
+            "Image upload to Supabase Storage failed. Ensure the 'produce-images' bucket exists and you are signed in."
+        );
+        return;
+      }
 
       const newListing: ProduceListing = {
-        listingId: makeSafeId("lst"),
-        farmerId: currentFarmer.farmerId,
-        ownerUid: authUid,
+        listingId: "",
+        farmerId: authUser.id,
+        ownerUid: authUser.id,
         farmerName: currentFarmer.fullName,
         farmerEmail: currentFarmer.email,
         farmerPhone: currentFarmer.phoneNumber,
         location: farmLocation.trim() || currentFarmer.location,
-        cropName: finalCropName.trim() || evaluation.crop_name,
+        cropName,
         category: evaluation.category,
         quantityKg: qty,
         imageUrl: upload.url,
@@ -482,141 +604,262 @@ export function FarmerMode({
         isUserUploaded: true,
       };
 
-      await onPublishListing(newListing);
+      const res = await onPublishListing(newListing);
+      if (!res.ok) {
+        setEvalError(
+          res.error || "Could not save listing to Supabase database. No product was published."
+        );
+        return;
+      }
+
       onUpdateFarmerStatus(currentFarmer.farmerId, "Active Seller");
-      setPublishedBanner(`${newListing.cropName} is now live in the marketplace with your verified watermark stamp.`);
+      setPublishedBanner(
+        `${res.listing?.cropName || newListing.cropName} is saved in Supabase and now live across all buyer devices!`
+      );
       setCleanImageUrl(null);
       setStampedUrl(null);
       setEvaluation(null);
       setCropHint("");
+    } catch (err: any) {
+      setEvalError(err?.message || "Unexpected error while publishing harvest.");
     } finally {
       setIsPublishing(false);
     }
   };
 
   if (!currentFarmer) {
+    const supabaseReady = isSupabaseConfigured();
     return (
       <main className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#EBF5EC] via-[#FAF7F0] to-[#FEF3C7]/35">
         <div className="max-w-xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
           <div className="bg-white border border-[#1B5E20]/25 rounded-2xl p-6 sm:p-8 space-y-6 shadow-sm">
             <div className="space-y-2">
               <p className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FEF3C7] text-[#B45309] text-xs font-bold tracking-wide">
-                Farmer Portal · Deep Forest & Harvest Gold
+                Farmer Portal · Deep Forest &amp; Harvest Gold
               </p>
               <h1 className="font-display text-3xl font-semibold text-[#17261A]">
-                Sign in or verify your farm
+                {authMode === "signin" ? "Sign in to your farmer account" : "Create & verify your farm account"}
               </h1>
               <p className="text-sm text-[#506154] leading-relaxed">
-                Access AI harvest grading (Cotton, Grains, Fruits, Vegetables), AgroTwin 3D farm
-                prediction, farm visit requests, and direct buyer orders. Your Aadhaar is masked
-                immediately as{" "}
+                Real Supabase authentication is required to publish crops to the shared live
+                marketplace across all devices. Aadhaar is masked immediately as{" "}
                 <span className="font-medium text-[#17261A] tabular-nums">XXXX-XXXX-1234</span>.
               </p>
             </div>
 
-          <button
-            type="button"
-            disabled={regLoading}
-            onClick={handleDemoFarmer}
-            className="w-full min-h-[46px] px-4 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 hover:bg-[#DCF0DE] text-[#1B5E20] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <UserCheck className="w-4 h-4" />
-            Demo Farmer Login (Ramesh Patil · Verified)
-          </button>
-
-          <div className="relative flex items-center py-1">
-            <div className="flex-1 border-t border-[#E5E0D5]" />
-            <span className="px-3 text-xs text-[#506154]">or register a new farmer</span>
-            <div className="flex-1 border-t border-[#E5E0D5]" />
-          </div>
-
-          <form onSubmit={handleRegisterSubmit} className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-[#506154] mb-1">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  value={regName}
-                  onChange={(e) => setRegName(e.target.value)}
-                  placeholder="e.g., Mahendra Reddy"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
-                <input
-                  type="email"
-                  required
-                  value={regEmail}
-                  onChange={(e) => setRegEmail(e.target.value)}
-                  placeholder="farmer@gmail.com"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#506154] mb-1">10-Digit Mobile</label>
-                <input
-                  type="tel"
-                  inputMode="numeric"
-                  maxLength={10}
-                  required
-                  value={regPhone}
-                  onChange={(e) => setRegPhone(normalizeDigits(e.target.value).slice(0, 10))}
-                  placeholder="9876543210"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#506154] mb-1">12-Digit Aadhaar</label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={12}
-                  autoComplete="off"
-                  required
-                  value={regAadhaar}
-                  onChange={(e) => setRegAadhaar(normalizeDigits(e.target.value).slice(0, 12))}
-                  placeholder="Masked immediately"
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#506154] mb-1">Village / Farm Location</label>
-              <input
-                type="text"
-                required
-                value={regLocation}
-                onChange={(e) => setRegLocation(e.target.value)}
-                placeholder="e.g., Guntur, Andhra Pradesh"
-                className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-              />
-            </div>
-
-            {regError && (
-              <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium">
-                {regError}
+            {!supabaseReady && (
+              <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/30 text-xs text-[#991B1B] font-medium">
+                Supabase is not configured. Add <code>VITE_SUPABASE_URL</code> and{" "}
+                <code>VITE_SUPABASE_ANON_KEY</code> to enable real farmer accounts.
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={regLoading}
-              className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />}
-              Register & Verify Farm
-            </button>
-          </form>
+            {/* Auth Mode Switcher */}
+            <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F2EFE6] border border-[#E5E0D5]">
+              <button
+                type="button"
+                onClick={() => { setAuthMode("signup"); setRegError(null); setRegNotice(null); }}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                  authMode === "signup"
+                    ? "bg-[#1B5E20] text-white shadow-xs"
+                    : "text-[#506154] hover:text-[#17261A]"
+                }`}
+              >
+                New Farmer Sign Up
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthMode("signin"); setRegError(null); setRegNotice(null); }}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                  authMode === "signin"
+                    ? "bg-[#1B5E20] text-white shadow-xs"
+                    : "text-[#506154] hover:text-[#17261A]"
+                }`}
+              >
+                Existing Farmer Sign In
+              </button>
+            </div>
+
+            {authMode === "signin" ? (
+              <form onSubmit={handleSignInSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    required
+                    value={regEmail}
+                    onChange={(e) => setRegEmail(e.target.value)}
+                    placeholder="farmer@gmail.com"
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#506154] mb-1">Password</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={regPassword}
+                    onChange={(e) => setRegPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                  />
+                </div>
+
+                {regError && (
+                  <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium">
+                    {regError}
+                  </div>
+                )}
+                {regNotice && (
+                  <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium">
+                    {regNotice}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={regLoading || !supabaseReady}
+                  className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />}
+                  Sign In to Farmer Portal
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleRegisterSubmit} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Full Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      placeholder="e.g., Mahendra Reddy"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
+                    <input
+                      type="email"
+                      required
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder="farmer@gmail.com"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Password (min 6 chars)</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={regPassword}
+                      onChange={(e) => setRegPassword(e.target.value)}
+                      placeholder="Create a password"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">10-Digit Mobile</label>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      required
+                      value={regPhone}
+                      onChange={(e) => setRegPhone(normalizeDigits(e.target.value).slice(0, 10))}
+                      placeholder="9876543210"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">12-Digit Aadhaar</label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={12}
+                      autoComplete="off"
+                      required
+                      value={regAadhaar}
+                      onChange={(e) => setRegAadhaar(normalizeDigits(e.target.value).slice(0, 12))}
+                      placeholder="Masked immediately"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Village / Farm Location</label>
+                    <input
+                      type="text"
+                      required
+                      value={regLocation}
+                      onChange={(e) => setRegLocation(e.target.value)}
+                      placeholder="e.g., Guntur, AP"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                </div>
+
+                {regError && (
+                  <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium">
+                    {regError}
+                  </div>
+                )}
+                {regNotice && (
+                  <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium">
+                    {regNotice}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={regLoading || !supabaseReady}
+                  className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />}
+                  Create Account &amp; Verify Farm
+                </button>
+              </form>
+            )}
+
+            <div className="relative flex items-center py-0.5">
+              <div className="flex-1 border-t border-[#E5E0D5]" />
+              <span className="px-3 text-xs text-[#506154]">or</span>
+              <div className="flex-1 border-t border-[#E5E0D5]" />
+            </div>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                disabled={regLoading || !supabaseReady}
+                onClick={handleGoogleSignIn}
+                className="w-full min-h-[44px] px-4 rounded-xl bg-white border border-[#D8D3C6] hover:border-[#1B5E20] text-[#17261A] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                Continue with Google (Supabase OAuth)
+              </button>
+
+              <button
+                type="button"
+                disabled={regLoading}
+                onClick={handleDemoFarmer}
+                className="w-full min-h-[42px] px-4 rounded-xl bg-[#FAF7F0] border border-[#D97706]/30 hover:bg-[#FEF3C7]/60 text-[#92400E] text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <UserCheck className="w-4 h-4" />
+                Preview Farmer UI (Demo Only — Cannot Publish to Live Marketplace)
+              </button>
+            </div>
           </div>
         </div>
       </main>
     );
   }
 
-  const myListings = listings.filter((l) => l.farmerId === currentFarmer.farmerId);
+  const myListings = listings.filter((l) =>
+    authUser ? l.ownerUid === authUser.id || l.farmerId === authUser.id : l.farmerId === currentFarmer.farmerId
+  );
   const myListingIds = new Set(myListings.map((l) => l.listingId));
   const myVisits = farmVisits.filter(
     (v) => v.farmerId === currentFarmer.farmerId || v.farmerName === currentFarmer.fullName
@@ -668,6 +911,26 @@ export function FarmerMode({
           Switch Farmer
         </button>
       </section>
+
+      {!authUser && (
+        <div className="bg-[#FEF3C7] border border-[#D97706]/45 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs sm:text-sm text-[#78350F]">
+            <AlertTriangle className="w-5 h-5 text-[#D97706] shrink-0 mt-0.5" />
+            <span>
+              <strong>Demo Preview Mode:</strong> You are not signed in with a real Supabase
+              account. Viewing is enabled, but publishing crops to the shared marketplace requires
+              signing in with Email/Password or Google.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onLogoutFarmer}
+            className="px-4 min-h-[38px] rounded-xl bg-[#1B5E20] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Sign In to Publish
+          </button>
+        </div>
+      )}
 
       {/* Farmer Portal 4 Sub-Tabs */}
       <nav
@@ -1346,14 +1609,23 @@ export function FarmerMode({
                 <input type="range" min={priceMinSlider} max={priceMaxSlider} value={finalPriceInr} onChange={(e) => setFinalPriceInr(Number(e.target.value))} className="w-full accent-[#1B5E20]" />
               </div>
 
+              {evalError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/35 text-xs sm:text-sm text-[#991B1B] font-medium"
+                >
+                  {evalError}
+                </div>
+              )}
+
               <button
                 type="button"
-                disabled={isPublishing}
+                disabled={isPublishing || !authUser}
                 onClick={handlePublish}
-                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] disabled:cursor-not-allowed text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 {isPublishing ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-                Publish Verified Harvest
+                {authUser ? "Publish Verified Harvest" : "Sign In Required to Publish"}
               </button>
             </div>
           )}
@@ -1363,6 +1635,13 @@ export function FarmerMode({
       {/* Active Listings */}
       <section className="pt-4 border-t border-[#E5E0D5] space-y-4">
         <h2 className="font-display text-2xl font-semibold text-[#17261A]">Your active listings ({myListings.length})</h2>
+        {myListings.length === 0 ? (
+          <div className="bg-white border border-dashed border-[#1B5E20]/30 rounded-2xl p-8 text-center text-xs sm:text-sm text-[#506154]">
+            {authUser
+              ? "You haven't published any live products to Supabase yet. Capture a photo above, run AI grading, and click Publish Verified Harvest."
+              : "Sign in with a verified Supabase farmer account to view and manage your live marketplace listings."}
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {myListings.map((item) => (
             <div key={item.listingId} className="bg-white border border-[#E5E0D5] rounded-2xl overflow-hidden flex flex-col">
@@ -1384,6 +1663,7 @@ export function FarmerMode({
             </div>
           ))}
         </div>
+        )}
       </section>
       </>
       )}

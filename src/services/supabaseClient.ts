@@ -49,6 +49,9 @@ export function getSupabaseStatus(): {
   };
 }
 
+export const ACTUAL_PRODUCT_COLUMNS =
+  "id, title, name, category, price, unit, quantity, description, location, image_url, seller_id, status, created_at, updated_at";
+
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -235,39 +238,122 @@ function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string; mime: string
   return { blob: new Blob([bytes], { type: mime }), ext, mime };
 }
 
+async function hashBytesPrefix(bytes: Uint8Array): Promise<string> {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(digest))
+        .slice(0, 8)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+  } catch {
+    // Fallback to timestamp key if SubtleCrypto is unavailable
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 /**
- * Uploads produce/farm photos securely to Supabase Storage.
- * Falls back cleanly to the local data URL when running without Supabase Auth/config.
+ * Uploads produce/farm photos permanently to Supabase Storage.
+ * For real marketplace uploads (`requireSupabaseUpload: true`, default), this NEVER
+ * falls back to temporary base64 data URLs or blob URLs — it returns an explicit error
+ * when the user is unauthenticated or the bucket upload fails.
  */
 export async function uploadImageToSupabaseStorage(
   bucket: "produce-images" | "farm-photos",
   folderId: string,
-  dataUrl: string
-): Promise<{ url: string; storedInSupabase: boolean; path?: string }> {
+  dataUrl: string,
+  options?: { requireSupabaseUpload?: boolean }
+): Promise<{ url: string; storedInSupabase: boolean; path?: string; error?: string }> {
+  const requireUpload = options?.requireSupabaseUpload !== false;
+
+  if (!dataUrl || dataUrl.startsWith("blob:")) {
+    return {
+      url: "",
+      storedInSupabase: false,
+      error: "Temporary blob URLs cannot be saved. Please re-capture or upload your photo.",
+    };
+  }
+
+  // Already a permanent remote HTTP(S) URL (e.g., previously uploaded to Supabase Storage)
+  if (/^https?:\/\//i.test(dataUrl)) {
+    return { url: dataUrl, storedInSupabase: true };
+  }
+
   const supabase = getSupabaseClient();
-  if (!supabase || !dataUrl.startsWith("data:image/")) {
+  if (!supabase) {
+    if (requireUpload) {
+      return {
+        url: "",
+        storedInSupabase: false,
+        error: "Supabase is not configured. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.",
+      };
+    }
     return { url: dataUrl, storedInSupabase: false };
+  }
+
+  if (!dataUrl.startsWith("data:image/")) {
+    return {
+      url: "",
+      storedInSupabase: false,
+      error: "Unsupported image format. Please upload a JPEG, PNG, or WebP photo.",
+    };
   }
 
   try {
     const { data: sessionData } = await supabase.auth.getSession();
-    if (!sessionData?.session) {
+    const userId = sessionData?.session?.user?.id;
+    if (!userId) {
+      if (requireUpload) {
+        return {
+          url: "",
+          storedInSupabase: false,
+          error: "Please sign in with a verified Supabase farmer account before uploading photos.",
+        };
+      }
       return { url: dataUrl, storedInSupabase: false };
     }
-    const safeFolder = folderId.replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 64) || "uploads";
+
     const { blob, ext, mime } = dataUrlToBlob(dataUrl);
-    const objectPath = `${safeFolder}/${Date.now()}.${ext}`;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const contentHash = await hashBytesPrefix(bytes);
+    // Scope uploads under authenticated user's UID to satisfy RLS folder policies & avoid duplicates
+    const safeUserFolder = userId.replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 64) ||
+      folderId.replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 64) ||
+      "uploads";
+    const objectPath = `${safeUserFolder}/${contentHash}.${ext}`;
 
     const { error } = await supabase.storage.from(bucket).upload(objectPath, blob, {
       contentType: mime,
-      upsert: false,
+      cacheControl: "31536000",
+      upsert: true,
     });
-    if (error) throw error;
+    if (error) {
+      const msg = /bucket not found/i.test(error.message)
+        ? `Supabase Storage bucket "${bucket}" does not exist yet. Run supabase/migrations/003_marketplace_rls_storage_realtime.sql in the Supabase SQL Editor.`
+        : error.message || "Failed to upload image to Supabase Storage.";
+      return {
+        url: requireUpload ? "" : dataUrl,
+        storedInSupabase: false,
+        error: msg,
+      };
+    }
 
     const { data } = supabase.storage.from(bucket).getPublicUrl(objectPath);
-    if (!data?.publicUrl) throw new Error("Missing public URL.");
+    if (!data?.publicUrl) {
+      return {
+        url: requireUpload ? "" : dataUrl,
+        storedInSupabase: false,
+        error: "Image uploaded, but Supabase did not return a public URL.",
+      };
+    }
     return { url: data.publicUrl, storedInSupabase: true, path: objectPath };
-  } catch {
-    return { url: dataUrl, storedInSupabase: false };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Image upload failed unexpectedly.";
+    return {
+      url: requireUpload ? "" : dataUrl,
+      storedInSupabase: false,
+      error: message,
+    };
   }
 }

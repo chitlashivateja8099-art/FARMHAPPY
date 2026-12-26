@@ -11,13 +11,18 @@ import {
   MessageSquare,
   Mic,
   Phone,
+  RefreshCw,
   Search,
   ShieldCheck,
   ShoppingBag,
+  Sprout,
   Star,
   Store,
   UserCheck,
+  Wifi,
+  WifiOff,
 } from "lucide-react";
+import type { RealtimeSyncState } from "../App";
 import { DEMO_BUYER_SEED, HERO_BANNER_IMAGE } from "../data/initialListings";
 import type {
   AgroTwinReport,
@@ -43,6 +48,10 @@ interface CustomerModeProps {
   authUid: string;
   farmers: FarmerProfile[];
   listings: ProduceListing[];
+  listingsLoading: boolean;
+  listingsError: string | null;
+  realtimeStatus: RealtimeSyncState;
+  onRefreshProducts: () => void | Promise<void>;
   orders: OrderRecord[];
   messages: ChatMessage[];
   agroTwins: AgroTwinReport[];
@@ -83,6 +92,10 @@ export function CustomerMode({
   authUid,
   farmers,
   listings,
+  listingsLoading,
+  listingsError,
+  realtimeStatus,
+  onRefreshProducts,
   orders,
   messages,
   agroTwins,
@@ -601,22 +614,60 @@ export function CustomerMode({
             >
               <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
                 <div>
-                  <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#0C2D48]">
-                    Live verified marketplace
-                  </h2>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#0C2D48]">
+                      Live shared marketplace
+                    </h2>
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                        realtimeStatus === "subscribed"
+                          ? "bg-[#E0F2FE] border-[#0284C7]/35 text-[#0F4C81]"
+                          : realtimeStatus === "error"
+                            ? "bg-[#FEF2F2] border-[#B91C1C]/30 text-[#991B1B]"
+                            : "bg-[#F0F9FF] border-[#BAE6FD] text-[#335C7A]"
+                      }`}
+                    >
+                      {realtimeStatus === "subscribed" ? (
+                        <>
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                          <Wifi className="w-3 h-3" /> Live Realtime
+                        </>
+                      ) : realtimeStatus === "error" ? (
+                        <>
+                          <WifiOff className="w-3 h-3" /> Realtime offline
+                        </>
+                      ) : (
+                        <>Connecting…</>
+                      )}
+                    </span>
+                  </div>
                   <p className="text-sm text-[#335C7A] mt-1 tabular-nums">
-                    Showing {filtered.length} of {listings.length} verified crop &amp; produce batches
+                    {listingsLoading && listings.length === 0
+                      ? "Loading live products from Supabase…"
+                      : `Showing ${filtered.length} of ${listings.length} live farmer listing${listings.length === 1 ? "" : "s"} (newest first)`}
                   </p>
                 </div>
-                <div className="relative w-full md:w-72">
-                  <Search className="w-4 h-4 text-[#0284C7] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search crop, cotton, farmer…"
-                    className="w-full min-h-[44px] pl-10 pr-4 bg-white border border-[#BAE6FD] rounded-xl text-sm focus:outline-none focus:border-[#0284C7]"
-                  />
+                <div className="flex items-center gap-2 w-full md:w-auto">
+                  <div className="relative flex-1 md:w-72">
+                    <Search className="w-4 h-4 text-[#0284C7] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search crop, cotton, farmer…"
+                      className="w-full min-h-[44px] pl-10 pr-4 bg-white border border-[#BAE6FD] rounded-xl text-sm focus:outline-none focus:border-[#0284C7]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRefreshProducts()}
+                    disabled={listingsLoading}
+                    aria-label="Refresh marketplace products"
+                    className="min-h-[44px] px-3.5 rounded-xl bg-white border border-[#BAE6FD] hover:bg-[#E0F2FE] text-[#0F4C81] text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${listingsLoading ? "animate-spin" : ""}`} />
+                    <span className="hidden sm:inline">Refresh</span>
+                  </button>
                 </div>
               </div>
 
@@ -641,8 +692,98 @@ export function CustomerMode({
               </div>
             </section>
 
-            {/* Listings Grid */}
-            <section className="max-w-7xl mx-auto px-4 sm:px-6">
+            {/* Listings Grid with Loading, Error & Genuine Empty States */}
+            <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-5">
+              {listingsError && (
+                <div
+                  role="alert"
+                  className="bg-[#FEF2F2] border border-[#B91C1C]/30 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-[#991B1B]"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold">Unable to load live marketplace</p>
+                      <p className="text-xs mt-0.5">{listingsError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRefreshProducts()}
+                    className="px-4 min-h-[38px] rounded-xl bg-[#B91C1C] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Retry
+                  </button>
+                </div>
+              )}
+
+              {listingsLoading && listings.length === 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {[0, 1, 2].map((i) => (
+                    <div
+                      key={i}
+                      className="bg-white border border-[#BAE6FD] rounded-2xl overflow-hidden animate-pulse"
+                    >
+                      <div className="aspect-[4/3] bg-[#E0F2FE]" />
+                      <div className="p-5 space-y-3">
+                        <div className="h-3 w-24 bg-[#E0F2FE] rounded" />
+                        <div className="h-5 w-44 bg-[#BAE6FD]/60 rounded" />
+                        <div className="h-4 w-32 bg-[#E0F2FE] rounded" />
+                        <div className="h-10 w-full bg-[#E0F2FE] rounded-xl mt-4" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : !listingsError && filtered.length === 0 ? (
+                <div className="bg-white border border-dashed border-[#0284C7]/40 rounded-2xl p-10 sm:p-14 text-center space-y-3">
+                  <Sprout className="w-10 h-10 text-[#0284C7]/60 mx-auto" strokeWidth={1.6} />
+                  {listings.length === 0 ? (
+                    <>
+                      <h3 className="font-display text-xl font-semibold text-[#0C2D48]">
+                        No live farmer listings yet
+                      </h3>
+                      <p className="text-sm text-[#335C7A] max-w-md mx-auto">
+                        HappyFarm displays only real products stored in the shared Supabase database.
+                        As soon as any farmer uploads a crop from any device, it appears here live!
+                      </p>
+                      <div className="pt-2 flex flex-wrap justify-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={onSwitchToFarmer}
+                          className="px-5 min-h-[42px] rounded-xl bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Upload First Crop in Farmer Portal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRefreshProducts()}
+                          className="px-4 min-h-[42px] rounded-xl border border-[#BAE6FD] text-[#0F4C81] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" /> Check Again
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <h3 className="font-display text-xl font-semibold text-[#0C2D48]">
+                        No matching products found
+                      </h3>
+                      <p className="text-sm text-[#335C7A]">
+                        Try clearing your search or selecting &ldquo;All&rdquo; categories.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategory("All");
+                          setSearchQuery("");
+                        }}
+                        className="px-4 min-h-[40px] rounded-xl border border-[#BAE6FD] text-[#0F4C81] text-xs font-semibold cursor-pointer"
+                      >
+                        Reset Filters
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {filtered.map((item) => {
                   const isSafe = item.edibilityStatus === "Safe & Healthy to Eat";
@@ -706,10 +847,14 @@ export function CustomerMode({
                                 </span>
                               )}
                             </p>
-                            <p className="inline-flex items-center gap-1.5 tabular-nums">
-                              <Phone className="w-3 h-3 text-[#0284C7]" />
-                              <span>{item.farmerPhone}</span>
-                              <span aria-hidden="true">·</span>
+                            <p className="inline-flex items-center gap-1.5 tabular-nums flex-wrap">
+                              {item.farmerPhone && (
+                                <>
+                                  <Phone className="w-3 h-3 text-[#0284C7]" />
+                                  <span>{item.farmerPhone}</span>
+                                  <span aria-hidden="true">·</span>
+                                </>
+                              )}
                               <span>{item.location}</span>
                             </p>
                           </div>
@@ -808,6 +953,7 @@ export function CustomerMode({
                   );
                 })}
               </div>
+              )}
             </section>
           </>
         )}

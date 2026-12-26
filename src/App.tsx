@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "@supabase/supabase-js";
 import { ChatDrawer } from "./components/ChatDrawer";
 import { CustomerMode } from "./components/CustomerMode";
@@ -14,7 +14,6 @@ import {
   INITIAL_BUYERS,
   INITIAL_FARM_VISITS,
   INITIAL_FARMERS,
-  INITIAL_LISTINGS,
   INITIAL_MESSAGES,
 } from "./data/initialListings";
 import {
@@ -23,6 +22,7 @@ import {
   triggerOrderDelivered,
 } from "./services/apiService";
 import {
+  ACTUAL_PRODUCT_COLUMNS,
   getSupabaseClient,
   isSchemaError,
   isSupabaseConfigured,
@@ -48,7 +48,6 @@ import { makeSafeId } from "./utils/security";
 const KEYS = {
   farmers: "happyfarm_farmers_v3",
   buyers: "happyfarm_buyers_v3",
-  listings: "happyfarm_listings_v3",
   orders: "happyfarm_orders_v3",
   messages: "happyfarm_messages_v3",
   agroTwins: "happyfarm_agro_twins_v3",
@@ -57,6 +56,8 @@ const KEYS = {
   activeFarmer: "happyfarm_active_farmer_v3",
   activeBuyer: "happyfarm_active_buyer_v3",
 };
+
+export type RealtimeSyncState = "connecting" | "subscribed" | "error" | "closed";
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -103,12 +104,63 @@ function logSupabaseQueryWarning(operation: string, error: { code?: string; mess
   }
 }
 
+function parseProductGrade(description: string): {
+  grade: ProduceListing["grade"];
+  healthScore: number;
+  edibilityStatus: ProduceListing["edibilityStatus"];
+  farmerName?: string;
+  shelfLifeNote?: string;
+  summaryPoints: string[];
+} {
+  let grade: ProduceListing["grade"] = "Grade A: Premium Fresh";
+  let healthScore = 0;
+  let edibilityStatus: ProduceListing["edibilityStatus"] = "Safe & Healthy to Eat";
+  let farmerName: string | undefined;
+  let shelfLifeNote: string | undefined;
+  const summaryPoints: string[] = [];
+
+  if (description) {
+    const parts = description.split("|").map((p) => p.trim()).filter(Boolean);
+    for (const part of parts) {
+      if (/^Farmer:\s*/i.test(part)) {
+        farmerName = part.replace(/^Farmer:\s*/i, "").trim() || undefined;
+        continue;
+      }
+      if (/Grade\s*B/i.test(part)) grade = "Grade B: Good / Ripe";
+      else if (/Grade\s*C/i.test(part)) grade = "Grade C: Fair / Quick Sale";
+      else if (/Grade\s*A/i.test(part)) grade = "Grade A: Premium Fresh";
+
+      const scoreMatch = part.match(/(\d{1,3})\s*%\s*quality/i);
+      if (scoreMatch) {
+        const parsed = Number(scoreMatch[1]);
+        if (parsed >= 0 && parsed <= 100) healthScore = parsed;
+      }
+      if (/Consume Soon/i.test(part)) {
+        edibilityStatus = "Consume Soon";
+      }
+      if (/harvest|shelf|best before|days|fresh/i.test(part) && part.length < 90 && !scoreMatch) {
+        shelfLifeNote = shelfLifeNote || part;
+      }
+      summaryPoints.push(part);
+    }
+  }
+
+  return {
+    grade,
+    healthScore: healthScore > 0 ? healthScore : 85,
+    edibilityStatus,
+    farmerName,
+    shelfLifeNote,
+    summaryPoints,
+  };
+}
+
 /**
  * Maps a row from the ACTUAL live `public.products` table:
  * id (uuid), title, name, category, price, unit, quantity, description,
  * location, image_url, seller_id (uuid), status, created_at, updated_at.
  */
-function mapDbProduct(row: any): ProduceListing {
+function mapDbProduct(row: any, farmersByUid?: Map<string, FarmerProfile>): ProduceListing {
   const id = String(row.id || "");
   const price = Number(row.price) || 0;
   const quantity = Number(row.quantity) || 0;
@@ -119,35 +171,45 @@ function mapDbProduct(row: any): ProduceListing {
         ? "archived"
         : "active";
   const description = typeof row.description === "string" ? row.description.trim() : "";
+  const sellerId = row.seller_id ? String(row.seller_id) : "";
+  const knownFarmer = sellerId && farmersByUid ? farmersByUid.get(sellerId) : undefined;
+  const parsed = parseProductGrade(description);
+
+  const rawImageUrl = typeof row.image_url === "string" ? row.image_url.trim() : "";
+  // Never render stale browser-only blob URLs from DB rows
+  const safeImageUrl = rawImageUrl.startsWith("blob:") ? "" : rawImageUrl;
 
   return {
     listingId: id,
-    farmerId: row.seller_id ? String(row.seller_id) : "supabase-seller",
-    ownerUid: row.seller_id ? String(row.seller_id) : "supabase-seller",
-    farmerName: "Verified Farmer",
-    farmerPhone: "",
-    location: row.location || "India",
+    farmerId: sellerId || knownFarmer?.farmerId || "happyfarm-seller",
+    ownerUid: sellerId || knownFarmer?.ownerUid || "happyfarm-seller",
+    farmerName: knownFarmer?.fullName || parsed.farmerName || "HappyFarm Farmer",
+    farmerPhone: knownFarmer?.phoneNumber || "",
+    location: row.location || knownFarmer?.location || "India",
     cropName: row.title || row.name || "Fresh Produce",
     category: normalizeCategory(row.category),
     quantityKg: quantity,
-    imageUrl: row.image_url || "",
-    healthScore: 85,
-    grade: "Grade A: Premium Fresh",
-    edibilityStatus: "Safe & Healthy to Eat",
-    visualSummary: description ? [description] : [],
+    imageUrl: safeImageUrl,
+    healthScore: parsed.healthScore,
+    grade: parsed.grade,
+    edibilityStatus: parsed.edibilityStatus,
+    visualSummary: parsed.summaryPoints,
     estimatedPricePerKg: price,
     estimatedPriceMin: price,
     estimatedPriceMax: price,
     farmerPricePerKg: price,
-    shelfLifeNote: row.unit ? `Sold per ${row.unit}` : "Harvested fresh",
-    aadhaarVerified: true,
+    shelfLifeNote: parsed.shelfLifeNote || (row.unit ? `Sold per ${row.unit}` : "Fresh farm listing"),
+    aadhaarVerified: Boolean(knownFarmer?.verified),
     status,
     createdAt: row.created_at || new Date().toISOString(),
   };
 }
 
-const ACTUAL_PRODUCT_COLUMNS =
-  "id, title, name, category, price, unit, quantity, description, location, image_url, seller_id, status, created_at, updated_at";
+function sortListingsNewestFirst(items: ProduceListing[]): ProduceListing[] {
+  return [...items].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
 
 function AppContent() {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
@@ -165,9 +227,13 @@ function AppContent() {
   const [buyers, setBuyers] = useState<BuyerProfile[]>(() =>
     loadJson(KEYS.buyers, INITIAL_BUYERS)
   );
-  const [listings, setListings] = useState<ProduceListing[]>(() =>
-    loadJson(KEYS.listings, INITIAL_LISTINGS)
-  );
+  // Single source of truth: ONLY rows fetched from Supabase `public.products`
+  // Never seed demo listings or read/write marketplace products from localStorage.
+  const [listings, setListings] = useState<ProduceListing[]>([]);
+  const [listingsLoading, setListingsLoading] = useState<boolean>(true);
+  const [listingsError, setListingsError] = useState<string | null>(null);
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeSyncState>("connecting");
+
   const [orders, setOrders] = useState<OrderRecord[]>(() =>
     loadJson(KEYS.orders, [])
   );
@@ -196,9 +262,18 @@ function AppContent() {
   const [ordersOpen, setOrdersOpen] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
+  const farmersByUidRef = useRef<Map<string, FarmerProfile>>(new Map());
+  useEffect(() => {
+    const map = new Map<string, FarmerProfile>();
+    for (const f of farmers) {
+      if (f.ownerUid) map.set(f.ownerUid, f);
+      if (f.farmerId) map.set(f.farmerId, f);
+    }
+    farmersByUidRef.current = map;
+  }, [farmers]);
+
   useEffect(() => saveJson(KEYS.farmers, farmers), [farmers]);
   useEffect(() => saveJson(KEYS.buyers, buyers), [buyers]);
-  useEffect(() => saveJson(KEYS.listings, listings), [listings]);
   useEffect(() => saveJson(KEYS.orders, orders), [orders]);
   useEffect(() => saveJson(KEYS.messages, messages), [messages]);
   useEffect(() => saveJson(KEYS.agroTwins, agroTwins), [agroTwins]);
@@ -213,23 +288,85 @@ function AppContent() {
     return () => window.clearTimeout(t);
   }, [statusToast]);
 
+  // Clear stale legacy localStorage marketplace listings key if present from older builds
+  useEffect(() => {
+    try {
+      window.localStorage.removeItem("happyfarm_listings_v3");
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const fetchMarketplaceProducts = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!isSupabaseConfigured()) {
+      setListings([]);
+      setListingsLoading(false);
+      setListingsError(
+        "Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to load the live marketplace."
+      );
+      return;
+    }
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setListingsLoading(false);
+      setListingsError("Could not initialize Supabase client.");
+      return;
+    }
+    if (!opts?.silent) setListingsLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from("products")
+        .select(ACTUAL_PRODUCT_COLUMNS)
+        .in("status", ["active", "sold_out"])
+        .order("created_at", { ascending: false })
+        .limit(100);
+
+      if (error) {
+        logSupabaseQueryWarning("products.select", error);
+        setListingsError(`Could not load marketplace products: ${error.message}`);
+        return;
+      }
+
+      const mapped = sortListingsNewestFirst(
+        (data || []).map((row) => mapDbProduct(row, farmersByUidRef.current))
+      );
+      setListings(mapped);
+      setListingsError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Network error loading marketplace.";
+      setListingsError(`Could not load marketplace products: ${msg}`);
+    } finally {
+      setListingsLoading(false);
+    }
+  }, []);
+
   // Supabase Auth + GENUINE Live Connection Test + Initial Sync + Realtime Subscriptions
   useEffect(() => {
     if (mobileSessionId) return;
     if (!isSupabaseConfigured()) {
       setSupabaseState("not_configured");
       setSupabaseStatusMsg("Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to root .env");
+      setRealtimeStatus("closed");
+      setListingsLoading(false);
+      setListingsError(
+        "Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to load the live marketplace."
+      );
       return;
     }
     const supabase = getSupabaseClient();
     if (!supabase) {
       setSupabaseState("error");
       setSupabaseStatusMsg("Could not initialize Supabase client.");
+      setRealtimeStatus("error");
+      setListingsLoading(false);
       return;
     }
 
     let active = true;
+    let wasDropped = false;
+
     setSupabaseState("checking");
+    setRealtimeStatus("connecting");
     testSupabaseConnection().then((res) => {
       if (!active) return;
       setSupabaseState(res.state);
@@ -237,46 +374,111 @@ function AppContent() {
     });
 
     supabase.auth.getUser().then(({ data }) => {
-      if (active) setAuthUser(data.user ?? null);
+      if (!active) return;
+      setAuthUser(data.user ?? null);
     });
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (active) setAuthUser(session?.user ?? null);
+      if (!active) return;
+      setAuthUser(session?.user ?? null);
     });
 
-    // Hydrate public products using ONLY columns that actually exist on `public.products`
+    // Initial authoritative load from `public.products`
+    fetchMarketplaceProducts();
+
+    // Optional: fetch registered farmers from `public.farmers` if migrated (safe ignore if PGRST205)
     supabase
-      .from("products")
-      .select(ACTUAL_PRODUCT_COLUMNS)
-      .in("status", ["active", "sold_out"])
-      .order("created_at", { ascending: false })
-      .limit(60)
+      .from("farmers")
+      .select(
+        "farmer_id, owner_uid, full_name, email, phone_number, aadhaar_masked, aadhaar_hash, location, verified, account_status, live_status, blurry_rejections, last_seen, created_at"
+      )
+      .limit(100)
       .then(({ data, error }) => {
-        if (!active) return;
-        if (error) {
-          logSupabaseQueryWarning("products.select", error);
-          return;
+        if (!active || error || !data || data.length === 0) return;
+        const mappedFarmers: FarmerProfile[] = data.map((row: any) => ({
+          farmerId: String(row.farmer_id),
+          ownerUid: row.owner_uid ? String(row.owner_uid) : String(row.farmer_id),
+          fullName: row.full_name || "Verified Farmer",
+          email: row.email || "",
+          phoneNumber: row.phone_number || "",
+          aadhaarMasked: row.aadhaar_masked || "XXXX-XXXX-0000",
+          aadhaarHash: row.aadhaar_hash || "",
+          location: row.location || "India",
+          verified: Boolean(row.verified),
+          accountStatus: row.account_status || "verified",
+          liveStatus: row.live_status || "Online Now",
+          blurryRejections: Number(row.blurry_rejections) || 0,
+          lastSeen: row.last_seen || new Date().toISOString(),
+          createdAt: row.created_at || new Date().toISOString(),
+        }));
+        setFarmers((prev) => {
+          const ids = new Set(mappedFarmers.map((f) => f.farmerId));
+          return [...mappedFarmers, ...prev.filter((p) => !ids.has(p.farmerId))];
+        });
+      });
+
+    // Dedicated Realtime subscription for `public.products` with reconnection refetch
+    const productsChannel = supabase
+      .channel("happyfarm-products-realtime")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "products" },
+        (payload) => {
+          if (!active) return;
+          if (payload.eventType === "DELETE") {
+            const id = (payload.old as any)?.id;
+            if (id) {
+              setListings((prev) => prev.filter((l) => l.listingId !== String(id)));
+            } else {
+              // If replica identity wasn't set to FULL, fallback to silent refetch
+              fetchMarketplaceProducts({ silent: true });
+            }
+            return;
+          }
+          const newRow = payload.new as any;
+          if (!newRow?.id) return;
+          if (newRow.status === "archived") {
+            setListings((prev) => prev.filter((l) => l.listingId !== String(newRow.id)));
+            return;
+          }
+          const mapped = mapDbProduct(newRow, farmersByUidRef.current);
+          setListings((prev) =>
+            sortListingsNewestFirst([mapped, ...prev.filter((l) => l.listingId !== mapped.listingId)])
+          );
+          if (payload.eventType === "INSERT") {
+            setStatusToast(`New harvest just posted: ${mapped.cropName} (${mapped.location})`);
+          }
         }
-        if (data && data.length > 0) {
-          const remote = data.map(mapDbProduct);
-          setListings((prev) => {
-            const ids = new Set(remote.map((r) => r.listingId));
-            return [...remote, ...prev.filter((p) => !ids.has(p.listingId))];
-          });
+      )
+      .subscribe((status) => {
+        if (!active) return;
+        if (status === "SUBSCRIBED") {
+          setRealtimeStatus("subscribed");
+          if (wasDropped) {
+            wasDropped = false;
+            fetchMarketplaceProducts({ silent: true });
+          }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          wasDropped = true;
+          setRealtimeStatus("error");
+        } else if (status === "CLOSED") {
+          wasDropped = true;
+          setRealtimeStatus("closed");
         }
       });
 
-    // Realtime subscription for messages & products
-    const channel = supabase
-      .channel("happyfarm-realtime")
+    // Separate Realtime subscription for messages (so schema/RLS issues on messages never affect products)
+    const messagesChannel = supabase
+      .channel("happyfarm-messages-realtime")
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "messages" },
         (payload) => {
+          if (!active) return;
           const row = payload.new as any;
           if (!row?.message_id) return;
           const incoming: ChatMessage = {
             messageId: row.message_id,
-            listingId: String(row.product_id || row.listing_id || ""),
+            listingId: String(row.product_id || ""),
             senderUid: row.sender_uid || "remote",
             farmerUid: row.farmer_uid || "",
             buyerUid: row.buyer_uid || "",
@@ -290,28 +492,15 @@ function AppContent() {
           );
         }
       )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "products" },
-        (payload) => {
-          if (payload.eventType === "DELETE") {
-            const id = (payload.old as any)?.id;
-            if (id) setListings((prev) => prev.filter((l) => l.listingId !== String(id)));
-            return;
-          }
-          if (!payload.new || !(payload.new as any).id) return;
-          const mapped = mapDbProduct(payload.new);
-          setListings((prev) => [mapped, ...prev.filter((l) => l.listingId !== mapped.listingId)]);
-        }
-      )
       .subscribe();
 
     return () => {
       active = false;
       authListener.subscription.unsubscribe();
-      supabase.removeChannel(channel);
+      supabase.removeChannel(productsChannel);
+      supabase.removeChannel(messagesChannel);
     };
-  }, [mobileSessionId]);
+  }, [mobileSessionId, fetchMarketplaceProducts]);
 
   const messageCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -445,98 +634,158 @@ function AppContent() {
     });
   };
 
-  const handlePublishListing = async (listing: ProduceListing) => {
-    setListings((prev) => [listing, ...prev]);
-
+  const handlePublishListing = async (
+    listing: ProduceListing
+  ): Promise<{ ok: boolean; error?: string; listing?: ProduceListing }> => {
     const supabase = getSupabaseClient();
-    if (supabase && authUser) {
-      try {
-        const productUuid = isUuid(listing.listingId)
-          ? listing.listingId
-          : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-            ? crypto.randomUUID()
-            : undefined;
-
-        const descriptionParts = [
-          listing.visualSummary.length > 0 ? listing.visualSummary.join(" ") : "",
-          `${listing.grade} (${listing.healthScore}% quality) · ${listing.edibilityStatus}`,
-          listing.farmerName ? `Farmer: ${listing.farmerName}` : "",
-          listing.shelfLifeNote || "",
-        ].filter(Boolean);
-
-        const rowPayload: Record<string, unknown> = {
-          ...(productUuid ? { id: productUuid } : {}),
-          title: listing.cropName,
-          name: listing.cropName,
-          category: listing.category,
-          price: listing.farmerPricePerKg,
-          unit: "kg",
-          quantity: listing.quantityKg,
-          description: descriptionParts.join(" | ").slice(0, 1000),
-          location: listing.location,
-          image_url: listing.imageUrl,
-          seller_id: authUser.id,
-          status: "active",
-        };
-
-        const { data, error } = await supabase
-          .from("products")
-          .upsert(rowPayload)
-          .select("id")
-          .single();
-
-        if (error) {
-          logSupabaseQueryWarning("products.upsert", error);
-          setStatusToast(`Listing saved locally (Supabase warning: ${error.message})`);
-        } else if (data?.id && data.id !== listing.listingId) {
-          const oldId = listing.listingId;
-          const dbId = String(data.id);
-          setListings((prev) =>
-            prev.map((l) => (l.listingId === oldId ? { ...l, listingId: dbId } : l))
-          );
-        }
-      } catch (err) {
-        console.warn("[Supabase][products.upsert] Failed:", err);
-      }
+    if (!supabase || !isSupabaseConfigured()) {
+      return {
+        ok: false,
+        error: "Supabase is not configured. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.",
+      };
     }
 
-    sendServerNotification({
-      eventKey: `listing_new:${listing.listingId}`,
-      eventType: "farmer_listing_created",
-      title: `New Crop Listing: ${listing.cropName}`,
-      description: `${listing.farmerName} published ${listing.quantityKg} kg of ${listing.cropName} (${listing.healthScore}% quality) at ₹${listing.farmerPricePerKg}/kg.`,
-      details: {
-        Crop: listing.cropName,
-        Category: listing.category,
-        Farmer: listing.farmerName,
-        Location: listing.location,
-        Quantity: `${listing.quantityKg} kg`,
-        "Farmer Price": `₹${listing.farmerPricePerKg}/kg`,
-        "AI Market Range": `₹${listing.estimatedPriceMin}–₹${listing.estimatedPriceMax}/kg`,
-        Grade: listing.grade,
-      },
-    });
+    const { data: sessionData } = await supabase.auth.getSession();
+    const activeUser = sessionData?.session?.user || authUser;
+    if (!activeUser) {
+      return {
+        ok: false,
+        error:
+          "Please sign in with a verified Supabase farmer account before publishing to the live marketplace.",
+      };
+    }
+
+    const cleanImageUrl = (listing.imageUrl || "").trim();
+    if (!/^https?:\/\//i.test(cleanImageUrl)) {
+      return {
+        ok: false,
+        error:
+          "Product image must be permanently uploaded to Supabase Storage before publishing (temporary blob/data URLs are blocked).",
+      };
+    }
+
+    try {
+      const descriptionParts = [
+        listing.visualSummary.length > 0 ? listing.visualSummary.join(" ") : "",
+        `${listing.grade} (${listing.healthScore}% quality) · ${listing.edibilityStatus}`,
+        listing.farmerName ? `Farmer: ${listing.farmerName}` : "",
+        listing.shelfLifeNote || "",
+      ].filter(Boolean);
+
+      const rowPayload: Record<string, unknown> = {
+        title: listing.cropName.trim(),
+        name: listing.cropName.trim(),
+        category: listing.category,
+        price: Number(listing.farmerPricePerKg),
+        unit: "kg",
+        quantity: Number(listing.quantityKg),
+        description: descriptionParts.join(" | ").slice(0, 1000),
+        location: (listing.location || "India").trim(),
+        image_url: cleanImageUrl,
+        seller_id: activeUser.id,
+        status: "active",
+      };
+
+      const { data, error } = await supabase
+        .from("products")
+        .insert(rowPayload)
+        .select(ACTUAL_PRODUCT_COLUMNS)
+        .single();
+
+      if (error) {
+        logSupabaseQueryWarning("products.insert", error);
+        return {
+          ok: false,
+          error: `Database insert failed (${error.code || "error"}): ${error.message}`,
+        };
+      }
+
+      if (!data?.id) {
+        return {
+          ok: false,
+          error: "Database insert did not return a saved product ID. Check RLS policies on public.products.",
+        };
+      }
+
+      const savedListing = mapDbProduct(data, farmersByUidRef.current);
+      setListings((prev) =>
+        sortListingsNewestFirst([
+          savedListing,
+          ...prev.filter((l) => l.listingId !== savedListing.listingId),
+        ])
+      );
+
+      sendServerNotification({
+        eventKey: `listing_new:${savedListing.listingId}`,
+        eventType: "farmer_listing_created",
+        title: `New Crop Listing: ${savedListing.cropName}`,
+        description: `${savedListing.farmerName} published ${savedListing.quantityKg} kg of ${savedListing.cropName} (${savedListing.healthScore}% quality) at ₹${savedListing.farmerPricePerKg}/kg.`,
+        details: {
+          Crop: savedListing.cropName,
+          Category: savedListing.category,
+          Farmer: savedListing.farmerName,
+          Location: savedListing.location,
+          Quantity: `${savedListing.quantityKg} kg`,
+          "Farmer Price": `₹${savedListing.farmerPricePerKg}/kg`,
+          "AI Market Range": `₹${listing.estimatedPriceMin}–₹${listing.estimatedPriceMax}/kg`,
+          Grade: savedListing.grade,
+        },
+      });
+
+      setStatusToast(`Published ${savedListing.cropName} live to Supabase marketplace!`);
+      return { ok: true, listing: savedListing };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unexpected error publishing product.";
+      console.warn("[Supabase][products.insert] Failed:", err);
+      return { ok: false, error: msg };
+    }
   };
 
-  const handleDeleteListing = (listingId: string) => {
+  const handleDeleteListing = async (
+    listingId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const target = listings.find((l) => l.listingId === listingId);
-    setListings((prev) => prev.filter((l) => l.listingId !== listingId));
     const supabase = getSupabaseClient();
-    if (supabase && authUser && isUuid(listingId)) {
-      supabase
+    if (!supabase || !authUser) {
+      const msg = "Please sign in with the farmer account that owns this listing to remove it.";
+      setStatusToast(msg);
+      return { ok: false, error: msg };
+    }
+    if (!isUuid(listingId)) {
+      const msg = "Cannot delete: invalid product ID.";
+      setStatusToast(msg);
+      return { ok: false, error: msg };
+    }
+
+    try {
+      const { error } = await supabase
         .from("products")
         .delete()
         .eq("id", listingId)
-        .then(({ error }) => logSupabaseQueryWarning("products.delete", error));
-    }
-    if (target) {
-      sendServerNotification({
-        eventKey: `listing_del:${listingId}`,
-        eventType: "farmer_listing_removed",
-        title: `Listing Removed: ${target.cropName}`,
-        description: `${target.farmerName} removed the listing for ${target.cropName}.`,
-        details: { Crop: target.cropName, Farmer: target.farmerName, Location: target.location },
-      });
+        .eq("seller_id", authUser.id);
+
+      if (error) {
+        logSupabaseQueryWarning("products.delete", error);
+        setStatusToast(`Could not remove listing: ${error.message}`);
+        return { ok: false, error: error.message };
+      }
+
+      setListings((prev) => prev.filter((l) => l.listingId !== listingId));
+      setStatusToast(`Removed ${target?.cropName || "listing"} from marketplace.`);
+      if (target) {
+        sendServerNotification({
+          eventKey: `listing_del:${listingId}`,
+          eventType: "farmer_listing_removed",
+          title: `Listing Removed: ${target.cropName}`,
+          description: `${target.farmerName} removed the listing for ${target.cropName}.`,
+          details: { Crop: target.cropName, Farmer: target.farmerName, Location: target.location },
+        });
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to remove listing.";
+      setStatusToast(msg);
+      return { ok: false, error: msg };
     }
   };
 
@@ -891,6 +1140,7 @@ function AppContent() {
         {portal === "farmer" ? (
           <FarmerMode
             currentFarmer={currentFarmer}
+            authUser={authUser}
             authUid={authUid}
             listings={listings}
             orders={orders}
@@ -900,9 +1150,13 @@ function AppContent() {
             feedbackResponses={feedbackResponses}
             onRegisterFarmer={handleRegisterFarmer}
             onUpdateFarmerStatus={updateFarmerLiveStatus}
-            onLogoutFarmer={() => {
+            onLogoutFarmer={async () => {
               if (currentFarmer) updateFarmerLiveStatus(currentFarmer.farmerId, "Offline");
               setCurrentFarmer(null);
+              const sb = getSupabaseClient();
+              if (sb && authUser) {
+                await sb.auth.signOut();
+              }
             }}
             onPhoneLinkRequested={handlePhoneLinkRequested}
             onPublishListing={handlePublishListing}
@@ -920,6 +1174,10 @@ function AppContent() {
             authUid={authUid}
             farmers={farmers}
             listings={listings}
+            listingsLoading={listingsLoading}
+            listingsError={listingsError}
+            realtimeStatus={realtimeStatus}
+            onRefreshProducts={() => fetchMarketplaceProducts()}
             orders={orders}
             messages={messages}
             agroTwins={agroTwins}
