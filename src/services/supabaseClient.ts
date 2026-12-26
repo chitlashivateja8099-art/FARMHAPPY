@@ -49,15 +49,37 @@ export function getSupabaseStatus(): {
   };
 }
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: string | null | undefined): boolean {
+  return Boolean(value && UUID_REGEX.test(value.trim()));
+}
+
+export function isSchemaError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  const code = error.code || "";
+  const msg = error.message || "";
+  return (
+    code === "42703" || // undefined_column
+    code === "42P01" || // undefined_table
+    code === "PGRST205" || // table not found in schema cache
+    code === "PGRST204" || // column not found in schema cache
+    /does not exist|could not find the (table|column)/i.test(msg)
+  );
+}
+
 /**
  * Performs an actual live PostgreSQL query to verify Supabase connectivity & schema.
- * Never reports ok=true unless the real network request succeeds.
+ * Isolates single-table/column errors so one query mismatch does not falsely mark
+ * the entire Supabase connection as broken.
  */
 export async function testSupabaseConnection(): Promise<{
   ok: boolean;
   state: "connected" | "error" | "not_configured";
   message: string;
   tableMissing?: boolean;
+  warnings?: string[];
 }> {
   if (!isSupabaseConfigured()) {
     return {
@@ -74,25 +96,26 @@ export async function testSupabaseConnection(): Promise<{
       message: "Failed to initialize Supabase client.",
     };
   }
+
+  const warnings: string[] = [];
+  let reachable = false;
+  let tableMissing = false;
+
+  // Probe actual `products` table primary key column (`id`, NOT `listing_id`)
   try {
-    const { error } = await supabase.from("products").select("listing_id").limit(1);
-    if (error) {
-      const msg = error.message || "Supabase query error";
-      const tableMissing = /does not exist|could not find the table|PGRST205|42P01/i.test(msg);
+    const { error } = await supabase.from("products").select("id").limit(1);
+    if (!error) {
+      reachable = true;
+    } else if (isSchemaError(error)) {
+      tableMissing = error.code === "42P01" || error.code === "PGRST205";
+      warnings.push(`products query issue (${error.code || "schema"}): ${error.message}`);
+    } else {
       return {
         ok: false,
         state: "error",
-        tableMissing,
-        message: tableMissing
-          ? "Connected to project, but tables are missing — run supabase/migrations/001_initial_schema.sql in Supabase SQL Editor."
-          : msg,
+        message: error.message || "Supabase query error",
       };
     }
-    return {
-      ok: true,
-      state: "connected",
-      message: "Connected to Supabase PostgreSQL",
-    };
   } catch (err) {
     return {
       ok: false,
@@ -100,6 +123,54 @@ export async function testSupabaseConnection(): Promise<{
       message: err instanceof Error ? err.message : "Network error reaching Supabase",
     };
   }
+
+  // Fallback reachability probe on `listings.id` so a single table/column issue
+  // doesn't falsely report the entire Supabase database as disconnected.
+  if (!reachable) {
+    try {
+      const { error } = await supabase.from("listings").select("id").limit(1);
+      if (!error) {
+        reachable = true;
+      } else if (isSchemaError(error)) {
+        warnings.push(`listings query issue (${error.code || "schema"}): ${error.message}`);
+      } else {
+        return {
+          ok: false,
+          state: "error",
+          message: error.message || "Supabase query error",
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        state: "error",
+        message: err instanceof Error ? err.message : "Network error reaching Supabase",
+      };
+    }
+  }
+
+  if (reachable) {
+    return {
+      ok: true,
+      state: "connected",
+      tableMissing,
+      warnings: warnings.length > 0 ? warnings : undefined,
+      message:
+        warnings.length > 0
+          ? `Connected to Supabase PostgreSQL (${warnings.join(" | ")})`
+          : "Connected to Supabase PostgreSQL",
+    };
+  }
+
+  return {
+    ok: false,
+    state: "error",
+    tableMissing,
+    warnings,
+    message:
+      warnings.join(" | ") ||
+      "Connected to Supabase project, but expected tables were not found — run supabase/migrations/002_align_with_existing_products.sql.",
+  };
 }
 
 export async function signInWithEmailPassword(email: string, password: string): Promise<User> {

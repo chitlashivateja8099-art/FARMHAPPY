@@ -1,6 +1,10 @@
 {
   "name": "FreshMandi",
   "description": "Direct farmer-to-customer marketplace with vision AI photo clarity checks, freshness grading, edibility verification, fair INR pricing, live farmer chat, and instant reservation.",
-  "requestFramePermissions": ["camera"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

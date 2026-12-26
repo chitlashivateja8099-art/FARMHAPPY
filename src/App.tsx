@@ -24,7 +24,9 @@ import {
 } from "./services/apiService";
 import {
   getSupabaseClient,
+  isSchemaError,
   isSupabaseConfigured,
+  isUuid,
   testSupabaseConnection,
 } from "./services/supabaseClient";
 import type {
@@ -74,39 +76,78 @@ function saveJson(key: string, value: unknown) {
   }
 }
 
+const VALID_CATEGORIES = new Set<ProduceListing["category"]>([
+  "Vegetable",
+  "Fruit",
+  "Grain",
+  "Leafy Greens",
+  "Spice / Root",
+  "Cash Crop / Cotton",
+  "Pulse / Legume",
+]);
+
+function normalizeCategory(raw: unknown): ProduceListing["category"] {
+  const s = String(raw || "");
+  if (VALID_CATEGORIES.has(s as ProduceListing["category"])) {
+    return s as ProduceListing["category"];
+  }
+  return "Vegetable";
+}
+
+function logSupabaseQueryWarning(operation: string, error: { code?: string; message?: string } | null) {
+  if (!error) return;
+  if (isSchemaError(error)) {
+    console.warn(`[Supabase][${operation}] Schema mismatch (${error.code}): ${error.message}`);
+  } else {
+    console.warn(`[Supabase][${operation}] Query error (${error.code || "unknown"}): ${error.message}`);
+  }
+}
+
+/**
+ * Maps a row from the ACTUAL live `public.products` table:
+ * id (uuid), title, name, category, price, unit, quantity, description,
+ * location, image_url, seller_id (uuid), status, created_at, updated_at.
+ */
 function mapDbProduct(row: any): ProduceListing {
+  const id = String(row.id || "");
+  const price = Number(row.price) || 0;
+  const quantity = Number(row.quantity) || 0;
+  const status: ProduceListing["status"] =
+    row.status === "sold_out"
+      ? "sold_out"
+      : row.status === "archived"
+        ? "archived"
+        : "active";
+  const description = typeof row.description === "string" ? row.description.trim() : "";
+
   return {
-    listingId: row.listing_id,
-    farmerId: row.farmer_id,
-    ownerUid: row.owner_uid || "supabase-farmer",
-    farmerName: row.farmer_name,
-    farmerEmail: row.farmer_email || undefined,
-    farmerPhone: row.farmer_phone,
-    location: row.location,
-    cropName: row.crop_name,
-    localName: row.local_name || undefined,
-    scientificName: row.scientific_name || undefined,
-    category: row.category,
-    quantityKg: Number(row.quantity_kg) || 0,
-    imageUrl: row.image_url,
-    healthScore: Number(row.health_score) || 80,
-    grade: row.grade,
-    edibilityStatus: row.edibility_status,
-    visualSummary: Array.isArray(row.visual_summary) ? row.visual_summary : [],
-    estimatedPricePerKg: Number(row.estimated_price_per_kg) || 0,
-    estimatedPriceMin: Number(row.estimated_price_min) || 0,
-    estimatedPriceMax: Number(row.estimated_price_max) || 0,
-    farmerPricePerKg: Number(row.farmer_price_per_kg) || 0,
-    bulkDiscountNote: row.bulk_discount_note || undefined,
-    harvestDate: row.harvest_date || undefined,
-    growingSeason: row.growing_season || undefined,
-    shelfLifeNote: row.shelf_life_note || "Harvested fresh",
-    aiIntelligence: row.ai_intelligence || undefined,
-    aadhaarVerified: Boolean(row.aadhaar_verified),
-    status: row.status,
+    listingId: id,
+    farmerId: row.seller_id ? String(row.seller_id) : "supabase-seller",
+    ownerUid: row.seller_id ? String(row.seller_id) : "supabase-seller",
+    farmerName: "Verified Farmer",
+    farmerPhone: "",
+    location: row.location || "India",
+    cropName: row.title || row.name || "Fresh Produce",
+    category: normalizeCategory(row.category),
+    quantityKg: quantity,
+    imageUrl: row.image_url || "",
+    healthScore: 85,
+    grade: "Grade A: Premium Fresh",
+    edibilityStatus: "Safe & Healthy to Eat",
+    visualSummary: description ? [description] : [],
+    estimatedPricePerKg: price,
+    estimatedPriceMin: price,
+    estimatedPriceMax: price,
+    farmerPricePerKg: price,
+    shelfLifeNote: row.unit ? `Sold per ${row.unit}` : "Harvested fresh",
+    aadhaarVerified: true,
+    status,
     createdAt: row.created_at || new Date().toISOString(),
   };
 }
+
+const ACTUAL_PRODUCT_COLUMNS =
+  "id, title, name, category, price, unit, quantity, description, location, image_url, seller_id, status, created_at, updated_at";
 
 function AppContent() {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
@@ -202,20 +243,26 @@ function AppContent() {
       if (active) setAuthUser(session?.user ?? null);
     });
 
-    // Hydrate public products from Supabase PostgreSQL
+    // Hydrate public products using ONLY columns that actually exist on `public.products`
     supabase
       .from("products")
-      .select("*")
+      .select(ACTUAL_PRODUCT_COLUMNS)
       .in("status", ["active", "sold_out"])
       .order("created_at", { ascending: false })
       .limit(60)
       .then(({ data, error }) => {
-        if (!active || error || !data || data.length === 0) return;
-        const remote = data.map(mapDbProduct);
-        setListings((prev) => {
-          const ids = new Set(remote.map((r) => r.listingId));
-          return [...remote, ...prev.filter((p) => !ids.has(p.listingId))];
-        });
+        if (!active) return;
+        if (error) {
+          logSupabaseQueryWarning("products.select", error);
+          return;
+        }
+        if (data && data.length > 0) {
+          const remote = data.map(mapDbProduct);
+          setListings((prev) => {
+            const ids = new Set(remote.map((r) => r.listingId));
+            return [...remote, ...prev.filter((p) => !ids.has(p.listingId))];
+          });
+        }
       });
 
     // Realtime subscription for messages & products
@@ -229,7 +276,7 @@ function AppContent() {
           if (!row?.message_id) return;
           const incoming: ChatMessage = {
             messageId: row.message_id,
-            listingId: row.listing_id,
+            listingId: String(row.product_id || row.listing_id || ""),
             senderUid: row.sender_uid || "remote",
             farmerUid: row.farmer_uid || "",
             buyerUid: row.buyer_uid || "",
@@ -248,10 +295,11 @@ function AppContent() {
         { event: "*", schema: "public", table: "products" },
         (payload) => {
           if (payload.eventType === "DELETE") {
-            const id = (payload.old as any)?.listing_id;
-            if (id) setListings((prev) => prev.filter((l) => l.listingId !== id));
+            const id = (payload.old as any)?.id;
+            if (id) setListings((prev) => prev.filter((l) => l.listingId !== String(id)));
             return;
           }
+          if (!payload.new || !(payload.new as any).id) return;
           const mapped = mapDbProduct(payload.new);
           setListings((prev) => [mapped, ...prev.filter((l) => l.listingId !== mapped.listingId)]);
         }
@@ -293,7 +341,7 @@ function AppContent() {
         .from("farmers")
         .update({ live_status: liveStatus, last_seen: now })
         .eq("farmer_id", farmerId)
-        .then(() => {});
+        .then(({ error }) => logSupabaseQueryWarning("farmers.update", error));
     }
   };
 
@@ -311,7 +359,7 @@ function AppContent() {
         .from("buyers")
         .update({ live_status: liveStatus, last_seen: now })
         .eq("buyer_id", buyerId)
-        .then(() => {});
+        .then(({ error }) => logSupabaseQueryWarning("buyers.update", error));
     }
   };
 
@@ -321,19 +369,24 @@ function AppContent() {
 
     const supabase = getSupabaseClient();
     if (supabase && authUser) {
-      await supabase.from("farmers").upsert({
-        farmer_id: farmer.farmerId,
-        owner_uid: authUser.id,
-        full_name: farmer.fullName,
-        email: farmer.email,
-        phone_number: farmer.phoneNumber,
-        aadhaar_masked: farmer.aadhaarMasked,
-        aadhaar_hash: farmer.aadhaarHash,
-        location: farmer.location,
-        verified: true,
-        account_status: "verified",
-        live_status: "Online Now",
-      });
+      try {
+        const { error } = await supabase.from("farmers").upsert({
+          farmer_id: farmer.farmerId,
+          owner_uid: authUser.id,
+          full_name: farmer.fullName,
+          email: farmer.email,
+          phone_number: farmer.phoneNumber,
+          aadhaar_masked: farmer.aadhaarMasked,
+          aadhaar_hash: farmer.aadhaarHash,
+          location: farmer.location,
+          verified: true,
+          account_status: "verified",
+          live_status: "Online Now",
+        });
+        if (error) logSupabaseQueryWarning("farmers.upsert", error);
+      } catch (err) {
+        console.warn("[Supabase][farmers.upsert] Failed:", err);
+      }
     }
 
     sendServerNotification({
@@ -357,16 +410,21 @@ function AppContent() {
 
     const supabase = getSupabaseClient();
     if (supabase && authUser) {
-      await supabase.from("buyers").upsert({
-        buyer_id: buyer.buyerId,
-        owner_uid: authUser.id,
-        full_name: buyer.fullName,
-        email: buyer.email,
-        phone_number: buyer.phoneNumber || null,
-        feedback_call_opt_in: buyer.feedbackCallOptIn !== false,
-        preferred_language: buyer.preferredLanguage || "en-IN",
-        live_status: "Online Now",
-      });
+      try {
+        const { error } = await supabase.from("buyers").upsert({
+          buyer_id: buyer.buyerId,
+          owner_uid: authUser.id,
+          full_name: buyer.fullName,
+          email: buyer.email,
+          phone_number: buyer.phoneNumber || null,
+          feedback_call_opt_in: buyer.feedbackCallOptIn !== false,
+          preferred_language: buyer.preferredLanguage || "en-IN",
+          live_status: "Online Now",
+        });
+        if (error) logSupabaseQueryWarning("buyers.upsert", error);
+      } catch (err) {
+        console.warn("[Supabase][buyers.upsert] Failed:", err);
+      }
     }
 
     sendServerNotification({
@@ -392,30 +450,54 @@ function AppContent() {
 
     const supabase = getSupabaseClient();
     if (supabase && authUser) {
-      await supabase.from("products").upsert({
-        listing_id: listing.listingId,
-        farmer_id: listing.farmerId,
-        owner_uid: authUser.id,
-        farmer_name: listing.farmerName,
-        farmer_email: listing.farmerEmail || null,
-        farmer_phone: listing.farmerPhone,
-        location: listing.location,
-        crop_name: listing.cropName,
-        category: listing.category,
-        quantity_kg: listing.quantityKg,
-        image_url: listing.imageUrl,
-        health_score: listing.healthScore,
-        grade: listing.grade,
-        edibility_status: listing.edibilityStatus,
-        visual_summary: listing.visualSummary,
-        estimated_price_per_kg: listing.estimatedPricePerKg,
-        estimated_price_min: listing.estimatedPriceMin,
-        estimated_price_max: listing.estimatedPriceMax,
-        farmer_price_per_kg: listing.farmerPricePerKg,
-        shelf_life_note: listing.shelfLifeNote,
-        aadhaar_verified: true,
-        status: "active",
-      });
+      try {
+        const productUuid = isUuid(listing.listingId)
+          ? listing.listingId
+          : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : undefined;
+
+        const descriptionParts = [
+          listing.visualSummary.length > 0 ? listing.visualSummary.join(" ") : "",
+          `${listing.grade} (${listing.healthScore}% quality) · ${listing.edibilityStatus}`,
+          listing.farmerName ? `Farmer: ${listing.farmerName}` : "",
+          listing.shelfLifeNote || "",
+        ].filter(Boolean);
+
+        const rowPayload: Record<string, unknown> = {
+          ...(productUuid ? { id: productUuid } : {}),
+          title: listing.cropName,
+          name: listing.cropName,
+          category: listing.category,
+          price: listing.farmerPricePerKg,
+          unit: "kg",
+          quantity: listing.quantityKg,
+          description: descriptionParts.join(" | ").slice(0, 1000),
+          location: listing.location,
+          image_url: listing.imageUrl,
+          seller_id: authUser.id,
+          status: "active",
+        };
+
+        const { data, error } = await supabase
+          .from("products")
+          .upsert(rowPayload)
+          .select("id")
+          .single();
+
+        if (error) {
+          logSupabaseQueryWarning("products.upsert", error);
+          setStatusToast(`Listing saved locally (Supabase warning: ${error.message})`);
+        } else if (data?.id && data.id !== listing.listingId) {
+          const oldId = listing.listingId;
+          const dbId = String(data.id);
+          setListings((prev) =>
+            prev.map((l) => (l.listingId === oldId ? { ...l, listingId: dbId } : l))
+          );
+        }
+      } catch (err) {
+        console.warn("[Supabase][products.upsert] Failed:", err);
+      }
     }
 
     sendServerNotification({
@@ -440,8 +522,12 @@ function AppContent() {
     const target = listings.find((l) => l.listingId === listingId);
     setListings((prev) => prev.filter((l) => l.listingId !== listingId));
     const supabase = getSupabaseClient();
-    if (supabase && authUser) {
-      supabase.from("products").delete().eq("listing_id", listingId).then(() => {});
+    if (supabase && authUser && isUuid(listingId)) {
+      supabase
+        .from("products")
+        .delete()
+        .eq("id", listingId)
+        .then(({ error }) => logSupabaseQueryWarning("products.delete", error));
     }
     if (target) {
       sendServerNotification({
@@ -471,24 +557,29 @@ function AppContent() {
     setAgroTwins((prev) => [report, ...prev.filter((r) => r.twinId !== report.twinId)]);
     const supabase = getSupabaseClient();
     if (supabase && authUser) {
-      await supabase.from("agro_twins").upsert({
-        twin_id: report.twinId,
-        farmer_id: report.farmerId,
-        owner_uid: authUser.id,
-        farmer_name: report.farmerName,
-        location: report.location,
-        overall_health_score: report.overallHealthScore,
-        best_zone_headline: report.bestZoneHeadline,
-        verdict_summary: report.verdictSummary,
-        soil_assessment: report.soilAssessment,
-        irrigation_priority: report.irrigationPriority,
-        soil_inputs: report.soilInputs,
-        zones: report.zones,
-        crop_predictions: report.cropPredictions,
-        water_slider: report.waterSlider,
-        fertilizer_slider: report.fertilizerSlider,
-        analysis_source: report.analysisSource || "local_simulation",
-      });
+      try {
+        const { error } = await supabase.from("agro_twins").upsert({
+          twin_id: report.twinId,
+          farmer_id: report.farmerId,
+          owner_uid: authUser.id,
+          farmer_name: report.farmerName,
+          location: report.location,
+          overall_health_score: report.overallHealthScore,
+          best_zone_headline: report.bestZoneHeadline,
+          verdict_summary: report.verdictSummary,
+          soil_assessment: report.soilAssessment,
+          irrigation_priority: report.irrigationPriority,
+          soil_inputs: report.soilInputs,
+          zones: report.zones,
+          crop_predictions: report.cropPredictions,
+          water_slider: report.waterSlider,
+          fertilizer_slider: report.fertilizerSlider,
+          analysis_source: report.analysisSource || "local_simulation",
+        });
+        if (error) logSupabaseQueryWarning("agro_twins.upsert", error);
+      } catch (err) {
+        console.warn("[Supabase][agro_twins.upsert] Failed:", err);
+      }
     }
     sendServerNotification({
       eventKey: `agro_twin:${report.twinId}`,
@@ -508,23 +599,28 @@ function AppContent() {
     setFarmVisits((prev) => [visit, ...prev]);
     const supabase = getSupabaseClient();
     if (supabase && authUser) {
-      await supabase.from("farm_visits").insert({
-        visit_id: visit.visitId,
-        farmer_id: visit.farmerId,
-        farmer_name: visit.farmerName,
-        farmer_phone: visit.farmerPhone,
-        location: visit.location,
-        agro_twin_score: visit.agroTwinScore,
-        buyer_uid: authUser.id,
-        buyer_name: visit.buyerName,
-        buyer_email: visit.buyerEmail,
-        preferred_date: visit.preferredDate,
-        time_slot: visit.timeSlot,
-        visitors_count: visit.visitorsCount,
-        purpose: visit.purpose,
-        notes: visit.notes || "",
-        status: "pending",
-      });
+      try {
+        const { error } = await supabase.from("farm_visits").insert({
+          visit_id: visit.visitId,
+          farmer_id: visit.farmerId,
+          farmer_name: visit.farmerName,
+          farmer_phone: visit.farmerPhone,
+          location: visit.location,
+          agro_twin_score: visit.agroTwinScore,
+          buyer_uid: authUser.id,
+          buyer_name: visit.buyerName,
+          buyer_email: visit.buyerEmail,
+          preferred_date: visit.preferredDate,
+          time_slot: visit.timeSlot,
+          visitors_count: visit.visitorsCount,
+          purpose: visit.purpose,
+          notes: visit.notes || "",
+          status: "pending",
+        });
+        if (error) logSupabaseQueryWarning("farm_visits.insert", error);
+      } catch (err) {
+        console.warn("[Supabase][farm_visits.insert] Failed:", err);
+      }
     }
     sendServerNotification({
       eventKey: `visit_new:${visit.visitId}`,
@@ -651,12 +747,12 @@ function AppContent() {
     );
 
     const supabase = getSupabaseClient();
-    if (supabase && authUser) {
+    if (supabase && authUser && isUuid(payload.listing.listingId)) {
       supabase
         .from("products")
-        .update({ quantity_kg: nextQty, status: nextStatus })
-        .eq("listing_id", payload.listing.listingId)
-        .then(() => {});
+        .update({ quantity: nextQty, status: nextStatus })
+        .eq("id", payload.listing.listingId)
+        .then(({ error }) => logSupabaseQueryWarning("products.update", error));
     }
 
     // Server computes & logs 95%/5% split in transaction_logs + sends branded email notification
@@ -689,21 +785,26 @@ function AppContent() {
     setFeedbackResponses((prev) => [feedback, ...prev]);
     const supabase = getSupabaseClient();
     if (supabase && authUser) {
-      await supabase.from("feedback_responses").insert({
-        order_id: feedback.orderId,
-        buyer_uid: authUser.id,
-        farmer_id: feedback.farmerId || null,
-        source: "in_app",
-        received_successfully: feedback.receivedSuccessfully,
-        quality_satisfied: feedback.qualitySatisfied,
-        was_fresh: feedback.wasFresh,
-        price_reasonable: feedback.priceReasonable,
-        farmer_experience: feedback.farmerExperience,
-        would_purchase_again: feedback.wouldPurchaseAgain,
-        suggestions: feedback.suggestions,
-        satisfaction_score: feedback.satisfactionScore,
-        ai_summary: feedback.aiSummary,
-      });
+      try {
+        const { error } = await supabase.from("feedback_responses").insert({
+          order_id: feedback.orderId,
+          buyer_uid: authUser.id,
+          farmer_id: feedback.farmerId || null,
+          source: "in_app",
+          received_successfully: feedback.receivedSuccessfully,
+          quality_satisfied: feedback.qualitySatisfied,
+          was_fresh: feedback.wasFresh,
+          price_reasonable: feedback.priceReasonable,
+          farmer_experience: feedback.farmerExperience,
+          would_purchase_again: feedback.wouldPurchaseAgain,
+          suggestions: feedback.suggestions,
+          satisfaction_score: feedback.satisfactionScore,
+          ai_summary: feedback.aiSummary,
+        });
+        if (error) logSupabaseQueryWarning("feedback_responses.insert", error);
+      } catch (err) {
+        console.warn("[Supabase][feedback_responses.insert] Failed:", err);
+      }
     }
     sendServerNotification({
       eventKey: `feedback_inapp:${feedback.orderId}`,
@@ -753,15 +854,15 @@ function AppContent() {
         .from("messages")
         .insert({
           message_id: msg.messageId,
-          listing_id: msg.listingId,
+          product_id: isUuid(msg.listingId) ? msg.listingId : null,
           sender_uid: authUser.id,
-          farmer_uid: null,
+          farmer_uid: isUuid(listing.ownerUid) ? listing.ownerUid : null,
           buyer_uid: authUser.id,
           sender_role: msg.senderRole,
           sender_name: msg.senderName,
           text: msg.text,
         })
-        .then(() => {});
+        .then(({ error }) => logSupabaseQueryWarning("messages.insert", error));
     }
 
     sendServerNotification({

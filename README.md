@@ -31,7 +31,7 @@ npm install
 ```
 
 ### 2. Configure Supabase Database
-Run [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) in the [Supabase SQL Editor](https://supabase.com/dashboard/project/qjhejcbzuoeqreajmdvk/sql/new). It is idempotent and creates all 12 tables with Row Level Security (RLS), Realtime publication, and Storage buckets.
+Run [`supabase/migrations/002_align_with_existing_products.sql`](supabase/migrations/002_align_with_existing_products.sql) in the [Supabase SQL Editor](https://supabase.com/dashboard/project/qjhejcbzuoeqreajmdvk/sql/new). It preserves existing `public.products` and `public.listings` tables untouched, enables Row Level Security (RLS), and creates the 11 remaining tables (`profiles`, `farmers`, `buyers`, `orders`, `messages`, `farm_visits`, `agro_twins`, `notifications`, `transaction_logs`, `feedback_calls`, `feedback_responses`) using `product_id uuid references public.products(id)` plus the 3 Storage buckets.
 
 ### 3. Configure Root `.env`
 Copy `.env.example` to `.env` (or edit the existing `.env`) and add only the keys you have:

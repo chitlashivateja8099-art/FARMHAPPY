@@ -98,10 +98,11 @@ app.get("/api/system/status", (_req, res) => {
 // ---- Live Verification of All External Integrations (Real Connection Tests Only) ----
 app.get("/api/system/verify", async (_req, res) => {
   const requiredTables = [
+    "products",
+    "listings",
     "profiles",
     "farmers",
     "buyers",
-    "products",
     "orders",
     "messages",
     "farm_visits",
@@ -113,7 +114,7 @@ app.get("/api/system/verify", async (_req, res) => {
   ];
   const requiredBuckets = ["produce-images", "farm-photos", "feedback-recordings"];
 
-  // 1. Supabase Live Check
+  // 1. Supabase Live Check (uses actual SELECT queries — never head:true which masks PGRST205)
   const supabase = getSupabaseAdmin();
   let supabaseResult: Record<string, any>;
   if (!supabase) {
@@ -129,9 +130,16 @@ app.get("/api/system/verify", async (_req, res) => {
     let anyTableOk = false;
     for (const t of requiredTables) {
       try {
-        const { error } = await supabase.from(t).select("*", { head: true, count: "exact" }).limit(1);
-        if (error) tables[t] = error.message.slice(0, 120);
-        else {
+        const selectCols =
+          t === "products"
+            ? "id, title, name, category, price, unit, quantity, description, location, image_url, seller_id, status, created_at, updated_at"
+            : t === "listings"
+              ? "id, title, category, price, created_at"
+              : "*";
+        const { error } = await supabase.from(t).select(selectCols).limit(1);
+        if (error) {
+          tables[t] = `${error.code || "ERR"}: ${error.message.slice(0, 120)}`;
+        } else {
           tables[t] = "ok";
           anyTableOk = true;
         }
@@ -660,10 +668,16 @@ app.post("/api/orders", async (req, res) => {
     const farmerPayoutAmount = Math.round((totalAmount - platformCommissionAmount) * 100) / 100;
 
     const supabase = getSupabaseAdmin();
+    let dbSaved = false;
+    let dbWarning: string | undefined;
+    const isUuidId = (v: unknown) =>
+      typeof v === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v.trim());
+
     if (supabase) {
-      await supabase.from("orders").upsert({
+      const { error: orderErr } = await supabase.from("orders").upsert({
         order_id: orderId,
-        listing_id: b.listingId,
+        product_id: isUuidId(b.listingId) ? String(b.listingId).trim() : null,
         crop_name: b.cropName,
         image_url: b.imageUrl || null,
         buyer_name: b.buyerName || "HappyFarm Buyer",
@@ -688,19 +702,28 @@ app.post("/api/orders", async (req, res) => {
         status: "confirmed",
       });
 
-      await supabase.from("transaction_logs").insert({
-        order_id: orderId,
-        event_type: b.paymentStatus === "failed" ? "payment_failed" : "order_payment_recorded",
-        total_amount: totalAmount,
-        farmer_payout_amount: farmerPayoutAmount,
-        platform_commission_amount: platformCommissionAmount,
-        payment_status: b.paymentStatus || "paid",
-        payment_ref: b.paymentRef || null,
-        settlement_provider: "manual_pending_integration",
-        metadata: {
-          note: "Automated bank split pending Razorpay Route or Cashfree Easy Split integration.",
-        },
-      });
+      if (orderErr) {
+        dbWarning = `${orderErr.code || "DB_ERR"}: ${orderErr.message}`;
+        console.warn("[POST /api/orders] orders upsert warning:", dbWarning);
+      } else {
+        dbSaved = true;
+        const { error: txErr } = await supabase.from("transaction_logs").insert({
+          order_id: orderId,
+          event_type: b.paymentStatus === "failed" ? "payment_failed" : "order_payment_recorded",
+          total_amount: totalAmount,
+          farmer_payout_amount: farmerPayoutAmount,
+          platform_commission_amount: platformCommissionAmount,
+          payment_status: b.paymentStatus || "paid",
+          payment_ref: b.paymentRef || null,
+          settlement_provider: "manual_pending_integration",
+          metadata: {
+            note: "Automated bank split pending Razorpay Route or Cashfree Easy Split integration.",
+          },
+        });
+        if (txErr) {
+          console.warn("[POST /api/orders] transaction_logs warning:", txErr.message);
+        }
+      }
     }
 
     const emailResult = await queueAndSendEmailNotification({
@@ -740,6 +763,8 @@ app.post("/api/orders", async (req, res) => {
       farmerPayoutAmount,
       platformCommissionAmount,
       settlementStatus: "pending_manual_settlement",
+      dbSaved,
+      ...(dbWarning ? { dbWarning } : {}),
       emailStatus: emailResult.status,
     });
   } catch (err: any) {
@@ -756,10 +781,11 @@ app.post("/api/orders/:orderId/deliver", async (req, res) => {
 
     const supabase = getSupabaseAdmin();
     if (supabase) {
-      await supabase
+      const { error } = await supabase
         .from("orders")
         .update({ status: "delivered", delivered_at: new Date().toISOString() })
         .eq("order_id", orderId);
+      if (error) console.warn("[deliver] orders update warning:", error.message);
     }
 
     await queueAndSendEmailNotification({
@@ -795,10 +821,11 @@ app.post("/api/orders/:orderId/cancel", async (req, res) => {
     const { buyerName, buyerEmail, farmerName, cropName, reason, totalPrice } = req.body ?? {};
     const supabase = getSupabaseAdmin();
     if (supabase) {
-      await supabase
+      const { error } = await supabase
         .from("orders")
         .update({ status: "cancelled" })
         .eq("order_id", orderId);
+      if (error) console.warn("[cancel] orders update warning:", error.message);
     }
     const emailResult = await queueAndSendEmailNotification({
       eventKey: `order_cancelled:${orderId}`,
