@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "@supabase/supabase-js";
+import { AuthCallback } from "./components/AuthCallback";
 import { ChatDrawer } from "./components/ChatDrawer";
 import { CustomerMode } from "./components/CustomerMode";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -23,10 +24,16 @@ import {
 } from "./services/apiService";
 import {
   ACTUAL_PRODUCT_COLUMNS,
+  AUTH_CALLBACK_PATH,
+  buildBuyerProfileFromUser,
+  buildFarmerProfileFromUser,
   getSupabaseClient,
+  hasAuthCallbackParams,
   isSchemaError,
   isSupabaseConfigured,
   isUuid,
+  resolveUserRole,
+  signOutSupabase,
   testSupabaseConnection,
 } from "./services/supabaseClient";
 import type {
@@ -55,6 +62,7 @@ const KEYS = {
   feedbacks: "happyfarm_feedback_responses_v3",
   activeFarmer: "happyfarm_active_farmer_v3",
   activeBuyer: "happyfarm_active_buyer_v3",
+  activePortal: "happyfarm_active_portal_v1",
 };
 
 export type RealtimeSyncState = "connecting" | "subscribed" | "error" | "closed";
@@ -211,12 +219,23 @@ function sortListingsNewestFirst(items: ProduceListing[]): ProduceListing[] {
   );
 }
 
+function isAuthCallbackLocation(): boolean {
+  const pathname = (window.location.pathname || "").replace(/\/+$/, "");
+  if (pathname === AUTH_CALLBACK_PATH) return true;
+  // Also catch email confirmation or OAuth tokens redirected to the root URL
+  return hasAuthCallbackParams(window.location.search, window.location.hash);
+}
+
 function AppContent() {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
   const mobileSessionId =
     params.get("mode") === "mobile-capture" ? params.get("sessionId") : null;
 
-  const [portal, setPortal] = useState<PortalMode>("buyer");
+  const [inAuthCallback, setInAuthCallback] = useState<boolean>(() => isAuthCallbackLocation());
+  const [portal, setPortal] = useState<PortalMode>(() => {
+    const saved = loadJson<PortalMode>(KEYS.activePortal, "buyer");
+    return saved === "farmer" ? "farmer" : "buyer";
+  });
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [supabaseState, setSupabaseState] = useState<SupabaseConnectionState>("not_configured");
   const [supabaseStatusMsg, setSupabaseStatusMsg] = useState<string>("");
@@ -281,6 +300,38 @@ function AppContent() {
   useEffect(() => saveJson(KEYS.feedbacks, feedbackResponses), [feedbackResponses]);
   useEffect(() => saveJson(KEYS.activeFarmer, currentFarmer), [currentFarmer]);
   useEffect(() => saveJson(KEYS.activeBuyer, currentBuyer), [currentBuyer]);
+  useEffect(() => saveJson(KEYS.activePortal, portal), [portal]);
+
+  // Keep local profile state aligned with persisted Supabase Auth session on refresh
+  const hydrateProfileFromAuthUser = useCallback(
+    (user: User, preferredRole?: "farmer" | "buyer", forceSwitchPortal = false) => {
+      const role = preferredRole || resolveUserRole(user);
+      if (role === "farmer") {
+        const farmer = buildFarmerProfileFromUser(user);
+        setCurrentFarmer((prev) =>
+          prev && prev.ownerUid === user.id
+            ? { ...prev, verified: farmer.verified, accountStatus: farmer.accountStatus, lastSeen: new Date().toISOString() }
+            : farmer
+        );
+        setFarmers((prev) =>
+          prev.some((f) => f.ownerUid === user.id) ? prev : [farmer, ...prev]
+        );
+        if (forceSwitchPortal) setPortal("farmer");
+      } else {
+        const buyer = buildBuyerProfileFromUser(user);
+        setCurrentBuyer((prev) =>
+          prev && prev.ownerUid === user.id
+            ? { ...prev, lastSeen: new Date().toISOString() }
+            : buyer
+        );
+        setBuyers((prev) =>
+          prev.some((b) => b.ownerUid === user.id) ? prev : [buyer, ...prev]
+        );
+        if (forceSwitchPortal) setPortal("buyer");
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!statusToast) return;
@@ -342,7 +393,7 @@ function AppContent() {
 
   // Supabase Auth + GENUINE Live Connection Test + Initial Sync + Realtime Subscriptions
   useEffect(() => {
-    if (mobileSessionId) return;
+    if (mobileSessionId || inAuthCallback) return;
     if (!isSupabaseConfigured()) {
       setSupabaseState("not_configured");
       setSupabaseStatusMsg("Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to root .env");
@@ -373,13 +424,22 @@ function AppContent() {
       setSupabaseStatusMsg(res.message);
     });
 
-    supabase.auth.getUser().then(({ data }) => {
+    // Restore persisted session immediately on page refresh
+    supabase.auth.getSession().then(({ data }) => {
       if (!active) return;
-      setAuthUser(data.user ?? null);
+      const sessionUser = data.session?.user ?? null;
+      setAuthUser(sessionUser);
+      if (sessionUser) {
+        hydrateProfileFromAuthUser(sessionUser);
+      }
     });
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       if (!active) return;
-      setAuthUser(session?.user ?? null);
+      const nextUser = session?.user ?? null;
+      setAuthUser(nextUser);
+      if (nextUser && (event === "SIGNED_IN" || event === "USER_UPDATED" || event === "TOKEN_REFRESHED")) {
+        hydrateProfileFromAuthUser(nextUser);
+      }
     });
 
     // Initial authoritative load from `public.products`
@@ -500,7 +560,28 @@ function AppContent() {
       supabase.removeChannel(productsChannel);
       supabase.removeChannel(messagesChannel);
     };
-  }, [mobileSessionId, fetchMarketplaceProducts]);
+  }, [mobileSessionId, inAuthCallback, fetchMarketplaceProducts, hydrateProfileFromAuthUser]);
+
+  const handleAuthCallbackComplete = useCallback(
+    (user: User, role: "farmer" | "buyer", message: string) => {
+      setAuthUser(user);
+      hydrateProfileFromAuthUser(user, role, true);
+      window.history.replaceState({}, document.title, "/");
+      setInAuthCallback(false);
+      setStatusToast(
+        role === "farmer"
+          ? `Email verified! Welcome to the Farmer Portal.`
+          : message || "Email verified! Welcome to HappyFarm."
+      );
+    },
+    [hydrateProfileFromAuthUser]
+  );
+
+  const handleAuthCallbackNavigate = useCallback((role: "farmer" | "buyer") => {
+    setPortal(role);
+    window.history.replaceState({}, document.title, "/");
+    setInAuthCallback(false);
+  }, []);
 
   const messageCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -512,6 +593,15 @@ function AppContent() {
 
   if (mobileSessionId) {
     return <MobileCaptureView sessionId={mobileSessionId} />;
+  }
+
+  if (inAuthCallback) {
+    return (
+      <AuthCallback
+        onAuthenticated={handleAuthCallbackComplete}
+        onNavigatePortal={handleAuthCallbackNavigate}
+      />
+    );
   }
 
   const authUid = authUser?.id || "local-preview";
@@ -1153,9 +1243,9 @@ function AppContent() {
             onLogoutFarmer={async () => {
               if (currentFarmer) updateFarmerLiveStatus(currentFarmer.farmerId, "Offline");
               setCurrentFarmer(null);
-              const sb = getSupabaseClient();
-              if (sb && authUser) {
-                await sb.auth.signOut();
+              if (authUser) {
+                await signOutSupabase();
+                setAuthUser(null);
               }
             }}
             onPhoneLinkRequested={handlePhoneLinkRequested}
@@ -1185,9 +1275,13 @@ function AppContent() {
             feedbackResponses={feedbackResponses}
             messageCounts={messageCounts}
             onRegisterBuyer={handleRegisterBuyer}
-            onLogoutBuyer={() => {
+            onLogoutBuyer={async () => {
               if (currentBuyer) updateBuyerLiveStatus(currentBuyer.buyerId, "Offline");
               setCurrentBuyer(null);
+              if (authUser && resolveUserRole(authUser) === "buyer") {
+                await signOutSupabase();
+                setAuthUser(null);
+              }
             }}
             onOpenChat={(listing) => {
               if (currentBuyer) updateBuyerLiveStatus(currentBuyer.buyerId, "Chatting with Farmer");

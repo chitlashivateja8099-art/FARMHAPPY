@@ -1,4 +1,11 @@
-import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
+import {
+  createClient,
+  type EmailOtpType,
+  type Session,
+  type SupabaseClient,
+  type User,
+} from "@supabase/supabase-js";
+import type { BuyerProfile, FarmerProfile } from "../types";
 
 const VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
 
@@ -10,6 +17,58 @@ const SUPABASE_ANON_KEY = (
   ""
 ).trim();
 
+export const PRODUCTION_SITE_URL = "https://farmhappy.vercel.app";
+export const AUTH_CALLBACK_PATH = "/auth/callback";
+export const PENDING_ROLE_KEY = "happyfarm_pending_auth_role";
+
+/**
+ * Returns the canonical Supabase auth callback redirect URL.
+ * - Uses VITE_AUTH_REDIRECT_URL if explicitly provided.
+ * - On localhost/127.0.0.1, stays on the local origin so local dev works.
+ * - On deployed domains (including farmhappy.vercel.app), redirects to
+ *   https://farmhappy.vercel.app/auth/callback.
+ */
+export function getAuthCallbackUrl(): string {
+  const explicit = (VITE_ENV?.VITE_AUTH_REDIRECT_URL || "").trim();
+  if (explicit) return explicit;
+
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return `${window.location.origin}${AUTH_CALLBACK_PATH}`;
+    }
+    const configuredSite = (VITE_ENV?.VITE_SITE_URL || PRODUCTION_SITE_URL).replace(/\/+$/, "");
+    return `${configuredSite}${AUTH_CALLBACK_PATH}`;
+  }
+
+  return `${PRODUCTION_SITE_URL}${AUTH_CALLBACK_PATH}`;
+}
+
+export function setPendingAuthRole(role: "farmer" | "buyer"): void {
+  try {
+    window.localStorage.setItem(PENDING_ROLE_KEY, role);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getPendingAuthRole(): "farmer" | "buyer" | null {
+  try {
+    const v = window.localStorage.getItem(PENDING_ROLE_KEY);
+    return v === "farmer" || v === "buyer" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingAuthRole(): void {
+  try {
+    window.localStorage.removeItem(PENDING_ROLE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 let client: SupabaseClient | null = null;
 
 export function isSupabaseConfigured(): boolean {
@@ -19,15 +78,20 @@ export function isSupabaseConfigured(): boolean {
 /**
  * Centralized frontend Supabase client using ONLY the public anon key.
  * NEVER expose SUPABASE_SERVICE_ROLE_KEY in frontend code.
+ *
+ * `detectSessionInUrl: false` is set intentionally so our dedicated
+ * `/auth/callback` handler processes PKCE codes, token_hash OTP links,
+ * and hash tokens deterministically without double-exchange race conditions.
  */
 export function getSupabaseClient(): SupabaseClient | null {
   if (!isSupabaseConfigured()) return null;
   if (!client) {
     client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       auth: {
+        flowType: "pkce",
         persistSession: true,
         autoRefreshToken: true,
-        detectSessionInUrl: true,
+        detectSessionInUrl: false,
       },
       realtime: {
         params: {
@@ -176,6 +240,12 @@ export async function testSupabaseConnection(): Promise<{
   };
 }
 
+export interface SignUpResult {
+  user: User | null;
+  session: Session | null;
+  needsEmailConfirmation: boolean;
+}
+
 export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.");
@@ -187,25 +257,64 @@ export async function signInWithEmailPassword(email: string, password: string): 
 export async function signUpWithEmailPassword(
   email: string,
   password: string,
-  metadata: { full_name: string; role: "farmer" | "buyer"; phone_number?: string }
-): Promise<User | null> {
+  metadata: {
+    full_name: string;
+    role: "farmer" | "buyer";
+    phone_number?: string;
+    location?: string;
+    aadhaar_masked?: string;
+    aadhaar_hash?: string;
+  }
+): Promise<SignUpResult> {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase is not configured.");
+  setPendingAuthRole(metadata.role);
+
+  const emailRedirectTo = getAuthCallbackUrl();
   const { data, error } = await supabase.auth.signUp({
     email,
     password,
-    options: { data: metadata },
+    options: {
+      data: metadata,
+      emailRedirectTo,
+    },
   });
   if (error) throw new Error(error.message);
-  return data.user;
+
+  // Supabase returns an empty identities array when email already exists and confirm-email is ON
+  if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+    throw new Error(
+      "An account with this email already exists. Please switch to Sign In or resend the confirmation email."
+    );
+  }
+
+  return {
+    user: data.user ?? null,
+    session: data.session ?? null,
+    needsEmailConfirmation: !data.session,
+  };
 }
 
-export async function signInWithGoogleOAuth(): Promise<void> {
+export async function resendConfirmationEmail(email: string): Promise<void> {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.auth.resend({
+    type: "signup",
+    email: email.trim().toLowerCase(),
+    options: {
+      emailRedirectTo: getAuthCallbackUrl(),
+    },
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function signInWithGoogleOAuth(role?: "farmer" | "buyer"): Promise<void> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  if (role) setPendingAuthRole(role);
   const { error } = await supabase.auth.signInWithOAuth({
     provider: "google",
-    options: { redirectTo: window.location.origin },
+    options: { redirectTo: getAuthCallbackUrl() },
   });
   if (error) throw new Error(error.message);
 }
@@ -213,6 +322,7 @@ export async function signInWithGoogleOAuth(): Promise<void> {
 export async function signOutSupabase(): Promise<void> {
   const supabase = getSupabaseClient();
   if (!supabase) return;
+  clearPendingAuthRole();
   await supabase.auth.signOut();
 }
 
@@ -221,6 +331,321 @@ export async function getCurrentSupabaseUser(): Promise<User | null> {
   if (!supabase) return null;
   const { data } = await supabase.auth.getUser();
   return data.user ?? null;
+}
+
+export function resolveUserRole(user: User | null | undefined): "farmer" | "buyer" {
+  const metaRole = (user?.user_metadata as Record<string, unknown> | undefined)?.role;
+  if (metaRole === "farmer" || metaRole === "buyer") return metaRole;
+  return getPendingAuthRole() || "buyer";
+}
+
+export function buildFarmerProfileFromUser(user: User): FarmerProfile {
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
+  const email = user.email || "";
+  return {
+    farmerId: user.id,
+    ownerUid: user.id,
+    fullName: String(meta.full_name || meta.name || email.split("@")[0] || "HappyFarm Farmer"),
+    email,
+    phoneNumber: String(meta.phone_number || ""),
+    aadhaarMasked: String(meta.aadhaar_masked || "XXXX-XXXX-0000"),
+    aadhaarHash: String(meta.aadhaar_hash || ""),
+    location: String(meta.location || "India"),
+    verified: Boolean(user.email_confirmed_at),
+    accountStatus: user.email_confirmed_at ? "verified" : "pending",
+    liveStatus: "Online Now",
+    blurryRejections: 0,
+    lastSeen: new Date().toISOString(),
+    createdAt: user.created_at || new Date().toISOString(),
+  };
+}
+
+export function buildBuyerProfileFromUser(user: User): BuyerProfile {
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
+  const email = user.email || "";
+  return {
+    buyerId: user.id,
+    ownerUid: user.id,
+    fullName: String(meta.full_name || meta.name || email.split("@")[0] || "HappyFarm Buyer"),
+    email,
+    phoneNumber: meta.phone_number ? String(meta.phone_number) : undefined,
+    liveStatus: "Online Now",
+    lastSeen: new Date().toISOString(),
+    createdAt: user.created_at || new Date().toISOString(),
+  };
+}
+
+export function hasAuthCallbackParams(search = window.location.search, hash = window.location.hash): boolean {
+  const q = new URLSearchParams(search);
+  const h = new URLSearchParams(hash.startsWith("#") ? hash.slice(1) : hash);
+  return Boolean(
+    q.has("code") ||
+      q.has("token_hash") ||
+      q.has("error") ||
+      q.has("error_description") ||
+      h.has("access_token") ||
+      h.has("error") ||
+      h.has("error_description")
+  );
+}
+
+export type AuthCallbackOutcome = {
+  status: "success" | "already_verified" | "error";
+  user?: User;
+  role?: "farmer" | "buyer";
+  authType?: string;
+  message: string;
+  errorCode?: string;
+};
+
+const VALID_OTP_TYPES = new Set<EmailOtpType>([
+  "signup",
+  "invite",
+  "magiclink",
+  "recovery",
+  "email_change",
+  "email",
+]);
+
+function formatFriendlyAuthError(rawMessage: string, rawCode?: string | null): string {
+  const msg = (rawMessage || "").toLowerCase();
+  const code = (rawCode || "").toLowerCase();
+
+  if (code === "otp_expired" || msg.includes("expired")) {
+    return "This confirmation link has expired. Please request a new confirmation email below and click the latest link.";
+  }
+  if (msg.includes("code verifier") || msg.includes("both auth code and code verifier")) {
+    return "This confirmation link must be opened in the same browser where you registered, or the link has already been used. Try signing in with your email and password, or resend a new confirmation email.";
+  }
+  if (msg.includes("already") || msg.includes("consumed") || msg.includes("flow state")) {
+    return "This confirmation link has already been used. You can sign in directly with your email and password.";
+  }
+  if (code === "access_denied" || msg.includes("invalid") || msg.includes("not valid")) {
+    return "This confirmation link is invalid or has already been replaced by a newer email. Please sign in or request a new confirmation link.";
+  }
+  return rawMessage || "We could not verify your email confirmation link. Please sign in or request a new confirmation email.";
+}
+
+let activeCallbackPromise: Promise<AuthCallbackOutcome> | null = null;
+let lastCallbackHref: string | null = null;
+
+/**
+ * Processes Supabase auth callback redirects safely and idempotently.
+ * Supports:
+ *  1. PKCE authorization code (`?code=...`) -> `exchangeCodeForSession`
+ *  2. Token hash OTP links (`?token_hash=...&type=signup|email|...`) -> `verifyOtp`
+ *  3. Implicit hash tokens (`#access_token=...&refresh_token=...`) -> `setSession`
+ *  4. Provider error redirects (`?error=...` or `#error=...`)
+ *  5. Safe reload on `/auth/callback` after params have already been cleaned
+ */
+export function completeAuthCallbackFromUrl(): Promise<AuthCallbackOutcome> {
+  const href = window.location.href;
+  if (activeCallbackPromise && lastCallbackHref === href) {
+    return activeCallbackPromise;
+  }
+
+  lastCallbackHref = href;
+  activeCallbackPromise = (async (): Promise<AuthCallbackOutcome> => {
+    if (!isSupabaseConfigured()) {
+      return {
+        status: "error",
+        message: "Supabase is not configured in this deployment. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel.",
+        errorCode: "not_configured",
+      };
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return {
+        status: "error",
+        message: "Unable to initialize the Supabase authentication client.",
+        errorCode: "client_init_failed",
+      };
+    }
+
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(
+      window.location.hash.startsWith("#") ? window.location.hash.slice(1) : window.location.hash
+    );
+
+    const errorParam = searchParams.get("error") || hashParams.get("error");
+    const errorCode = searchParams.get("error_code") || hashParams.get("error_code");
+    const errorDescription =
+      searchParams.get("error_description") || hashParams.get("error_description");
+    const code = searchParams.get("code");
+    const tokenHash = searchParams.get("token_hash");
+    const rawType = (searchParams.get("type") || hashParams.get("type") || "").toLowerCase();
+    const accessToken = hashParams.get("access_token");
+    const refreshToken = hashParams.get("refresh_token");
+
+    // Strip sensitive tokens/codes from browser URL immediately so a page refresh
+    // does not attempt to re-exchange an already-consumed single-use token.
+    const cleanUrl = () => {
+      if (window.location.search || window.location.hash) {
+        window.history.replaceState({}, document.title, window.location.pathname || AUTH_CALLBACK_PATH);
+      }
+    };
+
+    try {
+      // Case 1: Supabase returned an error in query/hash (e.g., expired OTP link)
+      if (errorParam || errorDescription) {
+        cleanUrl();
+        const { data: existing } = await supabase.auth.getSession();
+        if (existing?.session?.user) {
+          const role = resolveUserRole(existing.session.user);
+          clearPendingAuthRole();
+          return {
+            status: "already_verified",
+            user: existing.session.user,
+            role,
+            message: "Your email is already confirmed and you are signed in.",
+          };
+        }
+        return {
+          status: "error",
+          errorCode: errorCode || errorParam || "auth_error",
+          message: formatFriendlyAuthError(
+            errorDescription ? decodeURIComponent(errorDescription.replace(/\+/g, " ")) : errorParam || "",
+            errorCode
+          ),
+        };
+      }
+
+      // Case 2: PKCE Authorization Code (?code=...)
+      if (code) {
+        const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+        cleanUrl();
+        if (error) {
+          // If the user is already authenticated (e.g., refreshed right after exchange), succeed gracefully
+          const { data: existing } = await supabase.auth.getSession();
+          if (existing?.session?.user) {
+            const role = resolveUserRole(existing.session.user);
+            clearPendingAuthRole();
+            return {
+              status: "already_verified",
+              user: existing.session.user,
+              role,
+              message: "Your email is verified and your session is active.",
+            };
+          }
+          return {
+            status: "error",
+            errorCode: error.code || "code_exchange_failed",
+            message: formatFriendlyAuthError(error.message, error.code),
+          };
+        }
+        if (data.session?.user) {
+          const role = resolveUserRole(data.session.user);
+          clearPendingAuthRole();
+          return {
+            status: "success",
+            user: data.session.user,
+            role,
+            authType: rawType || "signup",
+            message: "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
+          };
+        }
+      }
+
+      // Case 3: Email OTP Token Hash (?token_hash=...&type=signup|email|recovery|...)
+      if (tokenHash && rawType) {
+        const otpType: EmailOtpType = VALID_OTP_TYPES.has(rawType as EmailOtpType)
+          ? (rawType as EmailOtpType)
+          : "email";
+        const { data, error } = await supabase.auth.verifyOtp({
+          token_hash: tokenHash,
+          type: otpType,
+        });
+        cleanUrl();
+        if (error) {
+          const { data: existing } = await supabase.auth.getSession();
+          if (existing?.session?.user) {
+            const role = resolveUserRole(existing.session.user);
+            clearPendingAuthRole();
+            return {
+              status: "already_verified",
+              user: existing.session.user,
+              role,
+              message: "Your email is already verified and you are signed in.",
+            };
+          }
+          return {
+            status: "error",
+            errorCode: error.code || "verify_otp_failed",
+            message: formatFriendlyAuthError(error.message, error.code),
+          };
+        }
+        const verifiedUser = data.session?.user || data.user;
+        if (verifiedUser) {
+          const role = resolveUserRole(verifiedUser);
+          clearPendingAuthRole();
+          return {
+            status: "success",
+            user: verifiedUser,
+            role,
+            authType: otpType,
+            message: "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
+          };
+        }
+      }
+
+      // Case 4: Implicit Flow Hash Tokens (#access_token=...&refresh_token=...)
+      if (accessToken && refreshToken) {
+        const { data, error } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        });
+        cleanUrl();
+        if (error) {
+          return {
+            status: "error",
+            errorCode: error.code || "set_session_failed",
+            message: formatFriendlyAuthError(error.message, error.code),
+          };
+        }
+        if (data.session?.user) {
+          const role = resolveUserRole(data.session.user);
+          clearPendingAuthRole();
+          return {
+            status: "success",
+            user: data.session.user,
+            role,
+            authType: rawType || "signup",
+            message: "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
+          };
+        }
+      }
+
+      // Case 5: Page refreshed after URL params were already cleared (or direct visit to /auth/callback)
+      const { data: currentSession } = await supabase.auth.getSession();
+      if (currentSession?.session?.user) {
+        const role = resolveUserRole(currentSession.session.user);
+        clearPendingAuthRole();
+        return {
+          status: "already_verified",
+          user: currentSession.session.user,
+          role,
+          message: "You are already verified and signed in to HappyFarm.",
+        };
+      }
+
+      return {
+        status: "error",
+        errorCode: "missing_token",
+        message:
+          "No confirmation code or token was found in this link. If you already confirmed your email, sign in directly — otherwise request a fresh confirmation email below.",
+      };
+    } catch (err) {
+      cleanUrl();
+      return {
+        status: "error",
+        errorCode: "unexpected_error",
+        message: formatFriendlyAuthError(err instanceof Error ? err.message : "Authentication failed."),
+      };
+    }
+  })();
+
+  return activeCallbackPromise;
 }
 
 function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string; mime: string } {

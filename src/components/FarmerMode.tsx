@@ -33,7 +33,9 @@ import {
 } from "lucide-react";
 import { DEMO_FARMER_SEED } from "../data/initialListings";
 import {
+  getAuthCallbackUrl,
   isSupabaseConfigured,
+  resendConfirmationEmail,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
   signUpWithEmailPassword,
@@ -145,6 +147,8 @@ export function FarmerMode({
   const [regError, setRegError] = useState<string | null>(null);
   const [regNotice, setRegNotice] = useState<string | null>(null);
   const [regLoading, setRegLoading] = useState(false);
+  const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(null);
+  const [resendLoading, setResendLoading] = useState(false);
 
   // Camera & upload state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -331,9 +335,33 @@ export function FarmerMode({
       await onRegisterFarmer(farmer, true);
       setFarmLocation(farmer.location);
     } catch (err: any) {
-      setRegError(err?.message || "Unable to sign in. Check your email and password.");
+      const msg = err?.message || "Unable to sign in. Check your email and password.";
+      setRegError(msg);
+      if (/not confirmed/i.test(msg)) {
+        setPendingConfirmEmail(email);
+      }
     } finally {
       setRegLoading(false);
+    }
+  };
+
+  const handleResendConfirmation = async () => {
+    const email = (pendingConfirmEmail || regEmail).trim().toLowerCase();
+    if (!isValidEmail(email)) {
+      setRegError("Enter your registered email address first.");
+      return;
+    }
+    setResendLoading(true);
+    setRegError(null);
+    try {
+      await resendConfirmationEmail(email);
+      setRegNotice(
+        `A new confirmation email has been sent to ${email}. Click the link inside (it returns to ${getAuthCallbackUrl()}).`
+      );
+    } catch (err: any) {
+      setRegError(err?.message || "Could not resend confirmation email.");
+    } finally {
+      setResendLoading(false);
     }
   };
 
@@ -341,6 +369,7 @@ export function FarmerMode({
     e.preventDefault();
     setRegError(null);
     setRegNotice(null);
+    setPendingConfirmEmail(null);
 
     const name = regName.trim();
     const email = regEmail.trim().toLowerCase();
@@ -358,34 +387,39 @@ export function FarmerMode({
     try {
       const aadhaarMasked = maskAadhaar(aadhaar);
       const aadhaarHash = await sha256Hex(aadhaar);
-      const signedUpUser = await signUpWithEmailPassword(email, regPassword, {
+      const result = await signUpWithEmailPassword(email, regPassword, {
         full_name: name,
         role: "farmer",
         phone_number: phone,
+        location,
+        aadhaar_masked: aadhaarMasked,
+        aadhaar_hash: aadhaarHash,
       });
 
       setRegAadhaar("");
       setRegPassword("");
 
-      if (!signedUpUser) {
+      // Email confirmation is ON: Supabase returns { user, session: null }
+      if (result.needsEmailConfirmation || !result.user || !result.session) {
+        setPendingConfirmEmail(email);
         setRegNotice(
-          "Account created! Check your email to confirm your address, then switch to Sign In to publish produce."
+          `Account created! We sent a confirmation email to ${email}. Click the link in your email to verify your farm (redirects to ${getAuthCallbackUrl()}) — then you will be signed in automatically.`
         );
         setAuthMode("signin");
         return;
       }
 
       const farmer: FarmerProfile = {
-        farmerId: signedUpUser.id,
-        ownerUid: signedUpUser.id,
+        farmerId: result.user.id,
+        ownerUid: result.user.id,
         fullName: name,
         email,
         phoneNumber: phone,
         aadhaarMasked,
         aadhaarHash,
         location,
-        verified: true,
-        accountStatus: "verified",
+        verified: Boolean(result.user.email_confirmed_at),
+        accountStatus: result.user.email_confirmed_at ? "verified" : "pending",
         liveStatus: "Online Now",
         blurryRejections: 0,
         lastSeen: new Date().toISOString(),
@@ -404,7 +438,7 @@ export function FarmerMode({
     setRegError(null);
     setRegNotice(null);
     try {
-      await signInWithGoogleOAuth();
+      await signInWithGoogleOAuth("farmer");
     } catch (err: any) {
       setRegError(err?.message || "Google sign-in failed. Ensure Google OAuth is enabled in Supabase Auth.");
     }
@@ -712,9 +746,31 @@ export function FarmerMode({
                   </div>
                 )}
                 {regNotice && (
-                  <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium">
-                    {regNotice}
+                  <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium space-y-2">
+                    <p>{regNotice}</p>
+                    {pendingConfirmEmail && (
+                      <button
+                        type="button"
+                        disabled={resendLoading}
+                        onClick={handleResendConfirmation}
+                        className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#144A18] cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                        Resend confirmation email
+                      </button>
+                    )}
                   </div>
+                )}
+                {!regNotice && pendingConfirmEmail && (
+                  <button
+                    type="button"
+                    disabled={resendLoading}
+                    onClick={handleResendConfirmation}
+                    className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                    Resend confirmation email to {pendingConfirmEmail}
+                  </button>
                 )}
 
                 <button
@@ -809,9 +865,31 @@ export function FarmerMode({
                   </div>
                 )}
                 {regNotice && (
-                  <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium">
-                    {regNotice}
+                  <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium space-y-2">
+                    <p>{regNotice}</p>
+                    {pendingConfirmEmail && (
+                      <button
+                        type="button"
+                        disabled={resendLoading}
+                        onClick={handleResendConfirmation}
+                        className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#144A18] cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                        Resend confirmation email
+                      </button>
+                    )}
                   </div>
+                )}
+                {!regNotice && pendingConfirmEmail && (
+                  <button
+                    type="button"
+                    disabled={resendLoading}
+                    onClick={handleResendConfirmation}
+                    className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                    Resend confirmation email to {pendingConfirmEmail}
+                  </button>
                 )}
 
                 <button

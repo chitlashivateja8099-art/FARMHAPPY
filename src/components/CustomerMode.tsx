@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  Loader2,
   LogOut,
   MessageSquare,
   Mic,
@@ -24,6 +25,15 @@ import {
 } from "lucide-react";
 import type { RealtimeSyncState } from "../App";
 import { DEMO_BUYER_SEED, HERO_BANNER_IMAGE } from "../data/initialListings";
+import {
+  buildBuyerProfileFromUser,
+  getAuthCallbackUrl,
+  isSupabaseConfigured,
+  resendConfirmationEmail,
+  signInWithEmailPassword,
+  signInWithGoogleOAuth,
+  signUpWithEmailPassword,
+} from "../services/supabaseClient";
 import type {
   AgroTwinReport,
   BuyerProfile,
@@ -59,7 +69,7 @@ interface CustomerModeProps {
   feedbackResponses: FeedbackResponseRecord[];
   messageCounts: Record<string, number>;
   onRegisterBuyer: (buyer: BuyerProfile) => Promise<void>;
-  onLogoutBuyer: () => void;
+  onLogoutBuyer: () => void | Promise<void>;
   onOpenChat: (listing: ProduceListing) => void;
   onOpenReserve: (listing: ProduceListing) => void;
   onOpenOrders: () => void;
@@ -121,8 +131,15 @@ export function CustomerMode({
   const [fbScore, setFbScore] = useState(90);
   const [fbText, setFbText] = useState("");
 
+  const [buyerAuthMode, setBuyerAuthMode] = useState<"signup" | "signin">("signup");
   const [buyerName, setBuyerName] = useState("");
   const [buyerEmail, setBuyerEmail] = useState("");
+  const [buyerPassword, setBuyerPassword] = useState("");
+  const [buyerAuthLoading, setBuyerAuthLoading] = useState(false);
+  const [buyerAuthError, setBuyerAuthError] = useState<string | null>(null);
+  const [buyerAuthNotice, setBuyerAuthNotice] = useState<string | null>(null);
+  const [pendingBuyerEmail, setPendingBuyerEmail] = useState<string | null>(null);
+  const [buyerResendLoading, setBuyerResendLoading] = useState(false);
   const [regOpen, setRegOpen] = useState(false);
 
   const filtered = useMemo(() => {
@@ -145,21 +162,100 @@ export function CustomerMode({
 
   const handleBuyerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const name = buyerName.trim();
-    const email = buyerEmail.trim();
-    if (name.length < 2 || !email.includes("@")) return;
-    await onRegisterBuyer({
-      buyerId: makeSafeId("buyer"),
-      ownerUid: authUid,
-      fullName: name,
-      email,
-      liveStatus: "Online Now",
-      lastSeen: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-    });
-    setRegOpen(false);
-    setBuyerName("");
-    setBuyerEmail("");
+    setBuyerAuthError(null);
+    setBuyerAuthNotice(null);
+    setPendingBuyerEmail(null);
+
+    const email = buyerEmail.trim().toLowerCase();
+    if (!email.includes("@")) {
+      setBuyerAuthError("Please enter a valid email address.");
+      return;
+    }
+    if (buyerPassword.length < 6) {
+      setBuyerAuthError("Password must be at least 6 characters.");
+      return;
+    }
+
+    if (!isSupabaseConfigured()) {
+      setBuyerAuthError("Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.");
+      return;
+    }
+
+    setBuyerAuthLoading(true);
+    try {
+      if (buyerAuthMode === "signin") {
+        const user = await signInWithEmailPassword(email, buyerPassword);
+        await onRegisterBuyer(buildBuyerProfileFromUser(user));
+        setRegOpen(false);
+        setBuyerPassword("");
+        return;
+      }
+
+      const name = buyerName.trim();
+      if (name.length < 2) {
+        setBuyerAuthError("Please enter your full name.");
+        return;
+      }
+
+      const result = await signUpWithEmailPassword(email, buyerPassword, {
+        full_name: name,
+        role: "buyer",
+      });
+      setBuyerPassword("");
+
+      if (result.needsEmailConfirmation || !result.user || !result.session) {
+        setPendingBuyerEmail(email);
+        setBuyerAuthNotice(
+          `Account created! Check ${email} and click the confirmation link (redirects to ${getAuthCallbackUrl()}) to verify and sign in automatically.`
+        );
+        setBuyerAuthMode("signin");
+        return;
+      }
+
+      await onRegisterBuyer(buildBuyerProfileFromUser(result.user));
+      setRegOpen(false);
+      setBuyerName("");
+      setBuyerEmail("");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Authentication failed.";
+      setBuyerAuthError(msg);
+      if (/not confirmed/i.test(msg)) {
+        setPendingBuyerEmail(email);
+      }
+    } finally {
+      setBuyerAuthLoading(false);
+    }
+  };
+
+  const handleBuyerResend = async () => {
+    const email = (pendingBuyerEmail || buyerEmail).trim().toLowerCase();
+    if (!email || !email.includes("@")) {
+      setBuyerAuthError("Enter your registered email address first.");
+      return;
+    }
+    setBuyerResendLoading(true);
+    setBuyerAuthError(null);
+    try {
+      await resendConfirmationEmail(email);
+      setBuyerAuthNotice(
+        `A fresh confirmation email has been sent to ${email}. Click the link inside to complete verification.`
+      );
+    } catch (err) {
+      setBuyerAuthError(err instanceof Error ? err.message : "Could not resend confirmation email.");
+    } finally {
+      setBuyerResendLoading(false);
+    }
+  };
+
+  const handleBuyerGoogleSignIn = async () => {
+    setBuyerAuthError(null);
+    try {
+      await signInWithGoogleOAuth("buyer");
+    } catch (err) {
+      setBuyerAuthError(
+        err instanceof Error ? err.message : "Google sign-in failed. Enable Google OAuth in Supabase Auth."
+      );
+    }
   };
 
   const handleDemoBuyer = async () => {
@@ -241,45 +337,138 @@ export function CustomerMode({
           )}
 
           {!currentBuyer && regOpen && (
-            <form
-              onSubmit={handleBuyerSubmit}
-              className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end shadow-xs"
-            >
-              <div>
-                <label htmlFor="b-name" className="block text-xs font-medium text-[#335C7A] mb-1">
-                  Full Name
-                </label>
-                <input
-                  id="b-name"
-                  type="text"
-                  required
-                  value={buyerName}
-                  onChange={(e) => setBuyerName(e.target.value)}
-                  placeholder="Your full name"
-                  className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
-                />
+            <div className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 sm:p-5 space-y-4 shadow-xs">
+              <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] max-w-xs">
+                <button
+                  type="button"
+                  onClick={() => { setBuyerAuthMode("signup"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
+                  className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
+                    buyerAuthMode === "signup"
+                      ? "bg-[#0F4C81] text-white"
+                      : "text-[#335C7A] hover:text-[#0F4C81]"
+                  }`}
+                >
+                  New Buyer Sign Up
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setBuyerAuthMode("signin"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
+                  className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
+                    buyerAuthMode === "signin"
+                      ? "bg-[#0F4C81] text-white"
+                      : "text-[#335C7A] hover:text-[#0F4C81]"
+                  }`}
+                >
+                  Sign In
+                </button>
               </div>
-              <div>
-                <label htmlFor="b-email" className="block text-xs font-medium text-[#335C7A] mb-1">
-                  Email Address
-                </label>
-                <input
-                  id="b-email"
-                  type="email"
-                  required
-                  value={buyerEmail}
-                  onChange={(e) => setBuyerEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
-                />
-              </div>
-              <button
-                type="submit"
-                className="min-h-[42px] px-4 rounded-lg bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold cursor-pointer"
+
+              <form
+                onSubmit={handleBuyerSubmit}
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end"
               >
-                Complete Registration
-              </button>
-            </form>
+                {buyerAuthMode === "signup" && (
+                  <div>
+                    <label htmlFor="b-name" className="block text-xs font-medium text-[#335C7A] mb-1">
+                      Full Name
+                    </label>
+                    <input
+                      id="b-name"
+                      type="text"
+                      required
+                      value={buyerName}
+                      onChange={(e) => setBuyerName(e.target.value)}
+                      placeholder="Your full name"
+                      className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label htmlFor="b-email" className="block text-xs font-medium text-[#335C7A] mb-1">
+                    Email Address
+                  </label>
+                  <input
+                    id="b-email"
+                    type="email"
+                    required
+                    value={buyerEmail}
+                    onChange={(e) => setBuyerEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="b-pass" className="block text-xs font-medium text-[#335C7A] mb-1">
+                    Password (min 6 chars)
+                  </label>
+                  <input
+                    id="b-pass"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={buyerPassword}
+                    onChange={(e) => setBuyerPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={buyerAuthLoading}
+                  className="min-h-[42px] px-4 rounded-lg bg-[#0F4C81] hover:bg-[#0A3A63] disabled:bg-slate-300 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {buyerAuthLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {buyerAuthMode === "signup" ? "Create Buyer Account" : "Sign In"}
+                </button>
+              </form>
+
+              {buyerAuthError && (
+                <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium space-y-2">
+                  <p>{buyerAuthError}</p>
+                  {pendingBuyerEmail && (
+                    <button
+                      type="button"
+                      disabled={buyerResendLoading}
+                      onClick={handleBuyerResend}
+                      className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
+                      Resend confirmation email to {pendingBuyerEmail}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {buyerAuthNotice && (
+                <div className="p-3 rounded-xl bg-[#E0F2FE] border border-[#0284C7]/30 text-xs text-[#0F4C81] font-medium space-y-2">
+                  <p>{buyerAuthNotice}</p>
+                  {pendingBuyerEmail && (
+                    <button
+                      type="button"
+                      disabled={buyerResendLoading}
+                      onClick={handleBuyerResend}
+                      className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
+                      Resend confirmation email
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleBuyerGoogleSignIn}
+                  className="px-3.5 min-h-[36px] rounded-lg border border-[#BAE6FD] bg-white hover:bg-[#F0F9FF] text-xs font-semibold text-[#0F4C81] cursor-pointer"
+                >
+                  Continue with Google
+                </button>
+                <span className="text-[11px] text-[#335C7A]">
+                  Email confirmation redirects to <code className="text-[#0F4C81]">/auth/callback</code>
+                </span>
+              </div>
+            </div>
           )}
 
           {/* Buyer Portal 3 Clean Sub-Tabs */}
