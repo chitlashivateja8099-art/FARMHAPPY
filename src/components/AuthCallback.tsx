@@ -3,7 +3,7 @@ import type { User } from "@supabase/supabase-js";
 import { AlertCircle, ArrowRight, CheckCircle2, Leaf, Loader2, MailCheck, RefreshCw } from "lucide-react";
 import {
   completeAuthCallbackFromUrl,
-  resendConfirmationEmail,
+  resendSignupEmailOtp,
   type AuthCallbackOutcome,
 } from "../services/supabaseClient";
 
@@ -63,15 +63,15 @@ export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallback
     }
     setResendLoading(true);
     try {
-      await resendConfirmationEmail(email);
+      await resendSignupEmailOtp(email);
       setResendStatus({
         ok: true,
-        text: `A fresh confirmation email has been sent to ${email}. Open the newest link in this same browser.`,
+        text: `A fresh 6-digit OTP verification code has been sent to ${email}. Return to Farmer Login or Buyer Login to enter the code.`,
       });
     } catch (err) {
       setResendStatus({
         ok: false,
-        text: err instanceof Error ? err.message : "Could not resend confirmation email.",
+        text: err instanceof Error ? err.message : "Could not send verification code.",
       });
     } finally {
       setResendLoading(false);
@@ -178,7 +178,7 @@ export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallback
               className="p-4 rounded-xl bg-[#FAF7F0] border border-[#E5E0D5] space-y-3"
             >
               <p className="text-xs font-semibold text-[#17261A]">
-                Need a new confirmation email?
+                Need a new 6-digit OTP verification code?
               </p>
               <input
                 type="email"
@@ -198,7 +198,7 @@ export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallback
                 ) : (
                   <RefreshCw className="w-3.5 h-3.5" />
                 )}
-                Resend Confirmation Email
+                Resend Verification OTP
               </button>
               {resendStatus && (
                 <p

@@ -27,13 +27,13 @@ import type { RealtimeSyncState } from "../App";
 import { DEMO_BUYER_SEED, HERO_BANNER_IMAGE } from "../data/initialListings";
 import {
   buildBuyerProfileFromUser,
-  getAuthCallbackUrl,
   isSupabaseConfigured,
-  resendConfirmationEmail,
+  resendSignupEmailOtp,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
   signUpWithEmailPassword,
 } from "../services/supabaseClient";
+import { EmailOtpVerification } from "./EmailOtpVerification";
 import type {
   AgroTwinReport,
   BuyerProfile,
@@ -139,6 +139,7 @@ export function CustomerMode({
   const [buyerAuthError, setBuyerAuthError] = useState<string | null>(null);
   const [buyerAuthNotice, setBuyerAuthNotice] = useState<string | null>(null);
   const [pendingBuyerEmail, setPendingBuyerEmail] = useState<string | null>(null);
+  const [showBuyerOtp, setShowBuyerOtp] = useState(false);
   const [buyerResendLoading, setBuyerResendLoading] = useState(false);
   const [regOpen, setRegOpen] = useState(false);
 
@@ -205,10 +206,10 @@ export function CustomerMode({
 
       if (result.needsEmailConfirmation || !result.user || !result.session) {
         setPendingBuyerEmail(email);
+        setShowBuyerOtp(true);
         setBuyerAuthNotice(
-          `Account created! Check ${email} and click the confirmation link (redirects to ${getAuthCallbackUrl()}) to verify and sign in automatically.`
+          `We sent a 6-digit verification code to ${email}. Enter it below to verify your buyer account.`
         );
-        setBuyerAuthMode("signin");
         return;
       }
 
@@ -236,12 +237,14 @@ export function CustomerMode({
     setBuyerResendLoading(true);
     setBuyerAuthError(null);
     try {
-      await resendConfirmationEmail(email);
+      await resendSignupEmailOtp(email);
+      setPendingBuyerEmail(email);
+      setShowBuyerOtp(true);
       setBuyerAuthNotice(
-        `A fresh confirmation email has been sent to ${email}. Click the link inside to complete verification.`
+        `A fresh 6-digit verification code has been sent to ${email}. Enter it below to verify your account.`
       );
     } catch (err) {
-      setBuyerAuthError(err instanceof Error ? err.message : "Could not resend confirmation email.");
+      setBuyerAuthError(err instanceof Error ? err.message : "Could not resend OTP code.");
     } finally {
       setBuyerResendLoading(false);
     }
@@ -336,7 +339,36 @@ export function CustomerMode({
             </div>
           )}
 
-          {!currentBuyer && regOpen && (
+          {!currentBuyer && regOpen && showBuyerOtp && pendingBuyerEmail && (
+            <div className="bg-white border border-[#0284C7]/35 rounded-2xl p-5 sm:p-6 max-w-md mx-auto shadow-sm">
+              <EmailOtpVerification
+                email={pendingBuyerEmail}
+                role="buyer"
+                initialNotice={buyerAuthNotice || undefined}
+                onVerified={async (verifiedUser, session) => {
+                  setShowBuyerOtp(false);
+                  setPendingBuyerEmail(null);
+                  setBuyerAuthError(null);
+                  if (session) {
+                    await onRegisterBuyer(buildBuyerProfileFromUser(verifiedUser));
+                    setRegOpen(false);
+                    setBuyerName("");
+                    setBuyerEmail("");
+                  } else {
+                    setBuyerAuthMode("signin");
+                    setBuyerEmail(verifiedUser.email || pendingBuyerEmail);
+                    setBuyerAuthNotice("Email verified! Sign in with your password to continue.");
+                  }
+                }}
+                onCancel={() => {
+                  setShowBuyerOtp(false);
+                  setBuyerAuthError(null);
+                }}
+              />
+            </div>
+          )}
+
+          {!currentBuyer && regOpen && !showBuyerOtp && (
             <div className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 sm:p-5 space-y-4 shadow-xs">
               <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] max-w-xs">
                 <button
@@ -433,7 +465,7 @@ export function CustomerMode({
                       className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
-                      Resend confirmation email to {pendingBuyerEmail}
+                      Send 6-digit OTP to {pendingBuyerEmail}
                     </button>
                   )}
                 </div>
@@ -450,7 +482,7 @@ export function CustomerMode({
                       className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
-                      Resend confirmation email
+                      Open OTP screen / Resend code
                     </button>
                   )}
                 </div>
@@ -465,7 +497,7 @@ export function CustomerMode({
                   Continue with Google
                 </button>
                 <span className="text-[11px] text-[#335C7A]">
-                  Email confirmation redirects to <code className="text-[#0F4C81]">/auth/callback</code>
+                  Verified with a 6-digit email OTP code — no confirmation link required.
                 </span>
               </div>
             </div>

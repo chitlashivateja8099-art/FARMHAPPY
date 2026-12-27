@@ -1,0 +1,40 @@
+<!--
+  HappyFarm Supabase Auth Email Template: "Confirm signup" (OTP ONLY — NO LINK)
+  Paste into:
+  Supabase Dashboard -> Authentication -> Emails -> Templates -> Confirm signup
+
+  Subject line:
+  Your HappyFarm verification code: {{ .Token }}
+
+  IMPORTANT:
+  - Uses {{ .Token }} (NOT {{ .ConfirmationURL }}) so NO clickable confirmation link is sent.
+  - Under Authentication -> Sign In / Providers -> Email, set:
+      * Confirm email: ON
+      * Email OTP Length: 6
+      * Email OTP Expiration: 600 (10 minutes)
+-->
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 28px 24px; background-color: #FAF7F0; border: 1px solid #E5E0D5; border-radius: 16px;">
+  <div style="text-align: center; margin-bottom: 20px;">
+    <div style="display: inline-block; padding: 8px 16px; background-color: #1B5E20; color: #FBBF24; border-radius: 10px; font-weight: 700; font-size: 16px;">
+      HappyFarm
+    </div>
+  </div>
+
+  <h2 style="color: #17261A; font-size: 22px; margin: 0 0 10px; text-align: center;">
+    Verify your email address
+  </h2>
+
+  <p style="color: #506154; font-size: 14px; line-height: 1.6; margin: 0 0 22px; text-align: center;">
+    Enter the verification code below inside the HappyFarm app to confirm your account. No link click is needed.
+  </p>
+
+  <div style="background-color: #FFFFFF; border: 2px dashed #1B5E20; border-radius: 12px; padding: 20px; text-align: center; margin: 0 auto 22px;">
+    <div style="font-size: 34px; font-weight: 800; letter-spacing: 8px; color: #1B5E20; font-family: 'Courier New', monospace;">
+      {{ .Token }}
+    </div>
+  </div>
+
+  <p style="color: #506154; font-size: 12px; line-height: 1.5; margin: 0; text-align: center;">
+    This code expires soon and can only be used once. If you did not sign up for HappyFarm, you can safely ignore this email.
+  </p>
+</div>

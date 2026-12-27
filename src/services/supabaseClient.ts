@@ -270,21 +270,28 @@ export async function signUpWithEmailPassword(
   if (!supabase) throw new Error("Supabase is not configured.");
   setPendingAuthRole(metadata.role);
 
-  const emailRedirectTo = getAuthCallbackUrl();
+  // NOTE: Intentionally omit `emailRedirectTo` because HappyFarm uses
+  // in-app Email OTP verification ({{ .Token }} in Supabase Confirm signup template).
   const { data, error } = await supabase.auth.signUp({
-    email,
+    email: email.trim().toLowerCase(),
     password,
     options: {
       data: metadata,
-      emailRedirectTo,
     },
   });
-  if (error) throw new Error(error.message);
+  if (error) {
+    if (/rate limit|too many requests|for security purposes/i.test(error.message)) {
+      throw new Error(
+        "Too many verification emails requested. Please wait 60 seconds before trying again."
+      );
+    }
+    throw new Error(error.message);
+  }
 
   // Supabase returns an empty identities array when email already exists and confirm-email is ON
   if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
     throw new Error(
-      "An account with this email already exists. Please switch to Sign In or resend the confirmation email."
+      "An account with this email already exists. Please switch to Sign In or verify with a new OTP code."
     );
   }
 
@@ -295,18 +302,88 @@ export async function signUpWithEmailPassword(
   };
 }
 
-export async function resendConfirmationEmail(email: string): Promise<void> {
+/**
+ * Verifies a 6-digit (or 6–8 digit, depending on Supabase Auth OTP length setting)
+ * email confirmation code entered inside HappyFarm.
+ */
+export async function verifySignupEmailOtp(
+  email: string,
+  rawToken: string
+): Promise<{ user: User; session: Session | null }> {
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase is not configured.");
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const token = rawToken.replace(/\D/g, "");
+
+  if (!normalizedEmail || !normalizedEmail.includes("@")) {
+    throw new Error("A valid registered email address is required.");
+  }
+  if (token.length < 6 || token.length > 8) {
+    throw new Error("Please enter the 6-digit verification code sent to your email.");
+  }
+
+  const { data, error } = await supabase.auth.verifyOtp({
+    email: normalizedEmail,
+    token,
+    type: "signup",
+  });
+
+  if (error) {
+    const code = (error.code || "").toLowerCase();
+    const msg = (error.message || "").toLowerCase();
+    if (code === "otp_expired" || msg.includes("expired") || msg.includes("invalid")) {
+      throw new Error(
+        "Incorrect or expired verification code. Please check the digits in your latest email, or tap Resend OTP for a new code."
+      );
+    }
+    if (msg.includes("rate limit") || msg.includes("too many")) {
+      throw new Error("Too many verification attempts. Please wait a minute and try again.");
+    }
+    throw new Error(error.message || "Could not verify the OTP code.");
+  }
+
+  const verifiedUser = data.session?.user || data.user;
+  if (!verifiedUser) {
+    throw new Error("Verification did not return a user account. Please try again.");
+  }
+
+  clearPendingAuthRole();
+  return {
+    user: verifiedUser,
+    session: data.session ?? null,
+  };
+}
+
+/**
+ * Requests a fresh email OTP code for a pending signup without sending a redirect URL.
+ */
+export async function resendSignupEmailOtp(email: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !normalizedEmail.includes("@")) {
+    throw new Error("Please enter a valid email address.");
+  }
+
   const { error } = await supabase.auth.resend({
     type: "signup",
-    email: email.trim().toLowerCase(),
-    options: {
-      emailRedirectTo: getAuthCallbackUrl(),
-    },
+    email: normalizedEmail,
   });
-  if (error) throw new Error(error.message);
+
+  if (error) {
+    const msg = (error.message || "").toLowerCase();
+    if (msg.includes("rate limit") || msg.includes("security purposes") || msg.includes("too many")) {
+      throw new Error(
+        "Please wait 60 seconds before requesting another OTP verification code."
+      );
+    }
+    throw new Error(error.message || "Could not resend OTP code.");
+  }
 }
+
+export const resendConfirmationEmail = resendSignupEmailOtp;
 
 export async function signInWithGoogleOAuth(role?: "farmer" | "buyer"): Promise<void> {
   const supabase = getSupabaseClient();

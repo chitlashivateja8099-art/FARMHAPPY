@@ -33,14 +33,15 @@ import {
 } from "lucide-react";
 import { DEMO_FARMER_SEED } from "../data/initialListings";
 import {
-  getAuthCallbackUrl,
+  buildFarmerProfileFromUser,
   isSupabaseConfigured,
-  resendConfirmationEmail,
+  resendSignupEmailOtp,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
   signUpWithEmailPassword,
   uploadImageToSupabaseStorage,
 } from "../services/supabaseClient";
+import { EmailOtpVerification } from "./EmailOtpVerification";
 import { evaluateProduceWithAI } from "../services/geminiService";
 import type {
   AgroTwinReport,
@@ -148,6 +149,7 @@ export function FarmerMode({
   const [regNotice, setRegNotice] = useState<string | null>(null);
   const [regLoading, setRegLoading] = useState(false);
   const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(null);
+  const [showOtpScreen, setShowOtpScreen] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
 
   // Camera & upload state
@@ -354,12 +356,14 @@ export function FarmerMode({
     setResendLoading(true);
     setRegError(null);
     try {
-      await resendConfirmationEmail(email);
+      await resendSignupEmailOtp(email);
+      setPendingConfirmEmail(email);
+      setShowOtpScreen(true);
       setRegNotice(
-        `A new confirmation email has been sent to ${email}. Click the link inside (it returns to ${getAuthCallbackUrl()}).`
+        `A 6-digit verification code has been sent to ${email}. Enter it below to verify your account.`
       );
     } catch (err: any) {
-      setRegError(err?.message || "Could not resend confirmation email.");
+      setRegError(err?.message || "Could not send verification OTP.");
     } finally {
       setResendLoading(false);
     }
@@ -399,13 +403,13 @@ export function FarmerMode({
       setRegAadhaar("");
       setRegPassword("");
 
-      // Email confirmation is ON: Supabase returns { user, session: null }
+      // Email OTP confirmation required: Supabase returns { user, session: null }
       if (result.needsEmailConfirmation || !result.user || !result.session) {
         setPendingConfirmEmail(email);
+        setShowOtpScreen(true);
         setRegNotice(
-          `Account created! We sent a confirmation email to ${email}. Click the link in your email to verify your farm (redirects to ${getAuthCallbackUrl()}) — then you will be signed in automatically.`
+          `We sent a 6-digit verification code to ${email}. Enter it below to verify your farmer account.`
         );
-        setAuthMode("signin");
         return;
       }
 
@@ -663,6 +667,41 @@ export function FarmerMode({
 
   if (!currentFarmer) {
     const supabaseReady = isSupabaseConfigured();
+
+    if (showOtpScreen && pendingConfirmEmail) {
+      return (
+        <main className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#EBF5EC] via-[#FAF7F0] to-[#FEF3C7]/35">
+          <div className="max-w-md mx-auto px-4 sm:px-6 py-12 sm:py-16">
+            <div className="bg-white border border-[#1B5E20]/25 rounded-2xl p-6 sm:p-8 shadow-sm">
+              <EmailOtpVerification
+                email={pendingConfirmEmail}
+                role="farmer"
+                initialNotice={regNotice || undefined}
+                onVerified={async (verifiedUser, session) => {
+                  setShowOtpScreen(false);
+                  setPendingConfirmEmail(null);
+                  setRegError(null);
+                  if (session) {
+                    const farmer = buildFarmerProfileFromUser(verifiedUser);
+                    await onRegisterFarmer(farmer, false);
+                    setFarmLocation(farmer.location);
+                  } else {
+                    setAuthMode("signin");
+                    setRegEmail(verifiedUser.email || pendingConfirmEmail);
+                    setRegNotice("Email verified successfully! You can now sign in with your password.");
+                  }
+                }}
+                onCancel={() => {
+                  setShowOtpScreen(false);
+                  setRegError(null);
+                }}
+              />
+            </div>
+          </div>
+        </main>
+      );
+    }
+
     return (
       <main className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#EBF5EC] via-[#FAF7F0] to-[#FEF3C7]/35">
         <div className="max-w-xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
@@ -675,8 +714,8 @@ export function FarmerMode({
                 {authMode === "signin" ? "Sign in to your farmer account" : "Create & verify your farm account"}
               </h1>
               <p className="text-sm text-[#506154] leading-relaxed">
-                Real Supabase authentication is required to publish crops to the shared live
-                marketplace across all devices. Aadhaar is masked immediately as{" "}
+                Verify your farm account with a 6-digit email OTP code to publish crops to the
+                shared live marketplace across all devices. Aadhaar is masked immediately as{" "}
                 <span className="font-medium text-[#17261A] tabular-nums">XXXX-XXXX-1234</span>.
               </p>
             </div>
@@ -756,7 +795,7 @@ export function FarmerMode({
                         className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#144A18] cursor-pointer disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                        Resend confirmation email
+                        Open OTP screen / Resend code
                       </button>
                     )}
                   </div>
@@ -769,7 +808,7 @@ export function FarmerMode({
                     className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                    Resend confirmation email to {pendingConfirmEmail}
+                    Send 6-digit OTP to verify {pendingConfirmEmail}
                   </button>
                 )}
 
@@ -875,7 +914,7 @@ export function FarmerMode({
                         className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#144A18] cursor-pointer disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                        Resend confirmation email
+                        Open OTP screen / Resend code
                       </button>
                     )}
                   </div>
@@ -888,7 +927,7 @@ export function FarmerMode({
                     className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                    Resend confirmation email to {pendingConfirmEmail}
+                    Send 6-digit OTP to verify {pendingConfirmEmail}
                   </button>
                 )}
 
