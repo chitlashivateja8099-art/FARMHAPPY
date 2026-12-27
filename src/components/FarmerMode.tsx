@@ -35,13 +35,15 @@ import { DEMO_FARMER_SEED } from "../data/initialListings";
 import {
   buildFarmerProfileFromUser,
   isSupabaseConfigured,
-  resendSignupEmailOtp,
+  normalizeIndianPhoneToE164,
+  resendPhoneSmsOtp,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
-  signUpWithEmailPassword,
+  signInWithPhoneAndPassword,
+  signUpWithPhoneAndPassword,
   uploadImageToSupabaseStorage,
 } from "../services/supabaseClient";
-import { EmailOtpVerification } from "./EmailOtpVerification";
+import { PhoneOtpVerification } from "./PhoneOtpVerification";
 import { evaluateProduceWithAI } from "../services/geminiService";
 import type {
   AgroTwinReport,
@@ -137,8 +139,9 @@ export function FarmerMode({
   const [rescheduleDate, setRescheduleDate] = useState("");
   const [rescheduleNote, setRescheduleNote] = useState("");
 
-  // Real Supabase Authentication & Registration state
+  // Real Supabase Authentication & Registration state (Phone SMS OTP primary)
   const [authMode, setAuthMode] = useState<"signin" | "signup">("signup");
+  const [signInIdentifierMode, setSignInIdentifierMode] = useState<"phone" | "email">("phone");
   const [regName, setRegName] = useState("");
   const [regEmail, setRegEmail] = useState("");
   const [regPassword, setRegPassword] = useState("");
@@ -148,7 +151,7 @@ export function FarmerMode({
   const [regError, setRegError] = useState<string | null>(null);
   const [regNotice, setRegNotice] = useState<string | null>(null);
   const [regLoading, setRegLoading] = useState(false);
-  const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(null);
+  const [pendingConfirmPhone, setPendingConfirmPhone] = useState<string | null>(null);
   const [showOtpScreen, setShowOtpScreen] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
 
@@ -309,38 +312,39 @@ export function FarmerMode({
     setRegError(null);
     setRegNotice(null);
 
-    const email = regEmail.trim().toLowerCase();
-    if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
-    if (regPassword.length < 6) return setRegError("Please enter your password (min 6 characters).");
+    if (regPassword.length < 6) {
+      return setRegError("Please enter your password (min 6 characters).");
+    }
 
     setRegLoading(true);
     try {
-      const user = await signInWithEmailPassword(email, regPassword);
-      const meta = (user.user_metadata || {}) as Record<string, any>;
-      const farmer: FarmerProfile = {
-        farmerId: user.id,
-        ownerUid: user.id,
-        fullName: meta.full_name || email.split("@")[0],
-        email: user.email || email,
-        phoneNumber: meta.phone_number || "",
-        aadhaarMasked: meta.aadhaar_masked || "XXXX-XXXX-0000",
-        aadhaarHash: "",
-        location: meta.location || "India",
-        verified: true,
-        accountStatus: "verified",
-        liveStatus: "Online Now",
-        blurryRejections: 0,
-        lastSeen: new Date().toISOString(),
-        createdAt: user.created_at || new Date().toISOString(),
-      };
+      let user: User;
+      if (signInIdentifierMode === "phone") {
+        const phoneE164 = normalizeIndianPhoneToE164(regPhone);
+        if (!phoneE164) {
+          setRegLoading(false);
+          return setRegError("Please enter a valid 10-digit Indian mobile number.");
+        }
+        user = await signInWithPhoneAndPassword(phoneE164, regPassword);
+      } else {
+        const email = regEmail.trim().toLowerCase();
+        if (!isValidEmail(email)) {
+          setRegLoading(false);
+          return setRegError("Please enter a valid email address.");
+        }
+        user = await signInWithEmailPassword(email, regPassword);
+      }
+
+      const farmer = buildFarmerProfileFromUser(user);
       setRegPassword("");
       await onRegisterFarmer(farmer, true);
       setFarmLocation(farmer.location);
     } catch (err: any) {
-      const msg = err?.message || "Unable to sign in. Check your email and password.";
+      const msg = err?.message || "Unable to sign in. Check your credentials.";
       setRegError(msg);
-      if (/not confirmed/i.test(msg)) {
-        setPendingConfirmEmail(email);
+      if (/not verified|not confirmed/i.test(msg) && signInIdentifierMode === "phone") {
+        const phoneE164 = normalizeIndianPhoneToE164(regPhone);
+        if (phoneE164) setPendingConfirmPhone(phoneE164);
       }
     } finally {
       setRegLoading(false);
@@ -348,22 +352,22 @@ export function FarmerMode({
   };
 
   const handleResendConfirmation = async () => {
-    const email = (pendingConfirmEmail || regEmail).trim().toLowerCase();
-    if (!isValidEmail(email)) {
-      setRegError("Enter your registered email address first.");
+    const phoneE164 = pendingConfirmPhone || normalizeIndianPhoneToE164(regPhone);
+    if (!phoneE164) {
+      setRegError("Enter your registered 10-digit mobile number first.");
       return;
     }
     setResendLoading(true);
     setRegError(null);
     try {
-      await resendSignupEmailOtp(email);
-      setPendingConfirmEmail(email);
+      await resendPhoneSmsOtp(phoneE164);
+      setPendingConfirmPhone(phoneE164);
       setShowOtpScreen(true);
       setRegNotice(
-        `A 6-digit verification code has been sent to ${email}. Enter it below to verify your account.`
+        `A 6-digit OTP has been sent via SMS to your mobile number. Enter it below within 5 minutes.`
       );
     } catch (err: any) {
-      setRegError(err?.message || "Could not send verification OTP.");
+      setRegError(err?.message || "Could not send SMS OTP.");
     } finally {
       setResendLoading(false);
     }
@@ -373,7 +377,7 @@ export function FarmerMode({
     e.preventDefault();
     setRegError(null);
     setRegNotice(null);
-    setPendingConfirmEmail(null);
+    setPendingConfirmPhone(null);
 
     const name = regName.trim();
     const email = regEmail.trim().toLowerCase();
@@ -384,17 +388,20 @@ export function FarmerMode({
     if (name.length < 2) return setRegError("Please enter your full name.");
     if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
     if (regPassword.length < 6) return setRegError("Please choose a password with at least 6 characters.");
-    if (!isValidIndianPhone(phone)) return setRegError("Please enter a valid 10-digit mobile number.");
+    if (!isValidIndianPhone(phone)) return setRegError("Please enter a valid 10-digit Indian mobile number.");
     if (!isValidAadhaar(aadhaar)) return setRegError("Please enter a valid 12-digit Aadhaar number.");
+
+    const phoneE164 = normalizeIndianPhoneToE164(phone);
+    if (!phoneE164) return setRegError("Please enter a valid 10-digit Indian mobile number.");
 
     setRegLoading(true);
     try {
       const aadhaarMasked = maskAadhaar(aadhaar);
       const aadhaarHash = await sha256Hex(aadhaar);
-      const result = await signUpWithEmailPassword(email, regPassword, {
+      const result = await signUpWithPhoneAndPassword(phoneE164, regPassword, {
         full_name: name,
+        email,
         role: "farmer",
-        phone_number: phone,
         location,
         aadhaar_masked: aadhaarMasked,
         aadhaar_hash: aadhaarHash,
@@ -403,34 +410,19 @@ export function FarmerMode({
       setRegAadhaar("");
       setRegPassword("");
 
-      // Email OTP confirmation required: Supabase returns { user, session: null }
-      if (result.needsEmailConfirmation || !result.user || !result.session) {
-        setPendingConfirmEmail(email);
+      // Phone SMS OTP verification required: Supabase returns { user, session: null }
+      if (result.needsPhoneVerification || !result.user || !result.session) {
+        setPendingConfirmPhone(phoneE164);
         setShowOtpScreen(true);
         setRegNotice(
-          `We sent a 6-digit verification code to ${email}. Enter it below to verify your farmer account.`
+          `We sent a 6-digit OTP via SMS to your mobile number. Enter it below within 5 minutes.`
         );
         return;
       }
 
-      const farmer: FarmerProfile = {
-        farmerId: result.user.id,
-        ownerUid: result.user.id,
-        fullName: name,
-        email,
-        phoneNumber: phone,
-        aadhaarMasked,
-        aadhaarHash,
-        location,
-        verified: Boolean(result.user.email_confirmed_at),
-        accountStatus: result.user.email_confirmed_at ? "verified" : "pending",
-        liveStatus: "Online Now",
-        blurryRejections: 0,
-        lastSeen: new Date().toISOString(),
-        createdAt: new Date().toISOString(),
-      };
+      const farmer = buildFarmerProfileFromUser(result.user);
       await onRegisterFarmer(farmer, false);
-      setFarmLocation(location);
+      setFarmLocation(farmer.location);
     } catch (err: any) {
       setRegError(err?.message || "Could not create farmer account.");
     } finally {
@@ -668,18 +660,18 @@ export function FarmerMode({
   if (!currentFarmer) {
     const supabaseReady = isSupabaseConfigured();
 
-    if (showOtpScreen && pendingConfirmEmail) {
+    if (showOtpScreen && pendingConfirmPhone) {
       return (
         <main className="min-h-[calc(100vh-4rem)] bg-gradient-to-b from-[#EBF5EC] via-[#FAF7F0] to-[#FEF3C7]/35">
           <div className="max-w-md mx-auto px-4 sm:px-6 py-12 sm:py-16">
             <div className="bg-white border border-[#1B5E20]/25 rounded-2xl p-6 sm:p-8 shadow-sm">
-              <EmailOtpVerification
-                email={pendingConfirmEmail}
+              <PhoneOtpVerification
+                phoneE164={pendingConfirmPhone}
                 role="farmer"
                 initialNotice={regNotice || undefined}
                 onVerified={async (verifiedUser, session) => {
                   setShowOtpScreen(false);
-                  setPendingConfirmEmail(null);
+                  setPendingConfirmPhone(null);
                   setRegError(null);
                   if (session) {
                     const farmer = buildFarmerProfileFromUser(verifiedUser);
@@ -687,8 +679,8 @@ export function FarmerMode({
                     setFarmLocation(farmer.location);
                   } else {
                     setAuthMode("signin");
-                    setRegEmail(verifiedUser.email || pendingConfirmEmail);
-                    setRegNotice("Email verified successfully! You can now sign in with your password.");
+                    setSignInIdentifierMode("phone");
+                    setRegNotice("Mobile number verified! You can now sign in with your mobile number and password.");
                   }
                 }}
                 onCancel={() => {
@@ -714,8 +706,8 @@ export function FarmerMode({
                 {authMode === "signin" ? "Sign in to your farmer account" : "Create & verify your farm account"}
               </h1>
               <p className="text-sm text-[#506154] leading-relaxed">
-                Verify your farm account with a 6-digit email OTP code to publish crops to the
-                shared live marketplace across all devices. Aadhaar is masked immediately as{" "}
+                Verify your mobile number via SMS OTP to publish crops to the shared live
+                marketplace across all devices. Aadhaar is masked immediately as{" "}
                 <span className="font-medium text-[#17261A] tabular-nums">XXXX-XXXX-1234</span>.
               </p>
             </div>
@@ -755,17 +747,61 @@ export function FarmerMode({
 
             {authMode === "signin" ? (
               <form onSubmit={handleSignInSubmit} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
-                  <input
-                    type="email"
-                    required
-                    value={regEmail}
-                    onChange={(e) => setRegEmail(e.target.value)}
-                    placeholder="farmer@gmail.com"
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-                  />
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => { setSignInIdentifierMode("phone"); setRegError(null); }}
+                    className={`px-3 py-1.5 rounded-lg font-semibold border cursor-pointer ${
+                      signInIdentifierMode === "phone"
+                        ? "bg-[#EBF5EC] border-[#1B5E20]/40 text-[#1B5E20]"
+                        : "bg-white border-[#E5E0D5] text-[#506154]"
+                    }`}
+                  >
+                    Mobile Number
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setSignInIdentifierMode("email"); setRegError(null); }}
+                    className={`px-3 py-1.5 rounded-lg font-semibold border cursor-pointer ${
+                      signInIdentifierMode === "email"
+                        ? "bg-[#EBF5EC] border-[#1B5E20]/40 text-[#1B5E20]"
+                        : "bg-white border-[#E5E0D5] text-[#506154]"
+                    }`}
+                  >
+                    Email (Existing Accounts)
+                  </button>
                 </div>
+
+                {signInIdentifierMode === "phone" ? (
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">
+                      10-Digit Mobile Number (+91)
+                    </label>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      required
+                      value={regPhone}
+                      onChange={(e) => setRegPhone(normalizeDigits(e.target.value).slice(0, 10))}
+                      placeholder="9876543210"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm tabular-nums focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
+                    <input
+                      type="email"
+                      required
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder="farmer@gmail.com"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-medium text-[#506154] mb-1">Password</label>
                   <input
@@ -780,14 +816,25 @@ export function FarmerMode({
                 </div>
 
                 {regError && (
-                  <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium">
-                    {regError}
+                  <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium space-y-2">
+                    <p>{regError}</p>
+                    {pendingConfirmPhone && (
+                      <button
+                        type="button"
+                        disabled={resendLoading}
+                        onClick={handleResendConfirmation}
+                        className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#1B5E20] cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                        Verify Mobile with SMS OTP
+                      </button>
+                    )}
                   </div>
                 )}
                 {regNotice && (
                   <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium space-y-2">
                     <p>{regNotice}</p>
-                    {pendingConfirmEmail && (
+                    {pendingConfirmPhone && (
                       <button
                         type="button"
                         disabled={resendLoading}
@@ -795,21 +842,10 @@ export function FarmerMode({
                         className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#144A18] cursor-pointer disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                        Open OTP screen / Resend code
+                        Open SMS OTP screen / Resend OTP
                       </button>
                     )}
                   </div>
-                )}
-                {!regNotice && pendingConfirmEmail && (
-                  <button
-                    type="button"
-                    disabled={resendLoading}
-                    onClick={handleResendConfirmation}
-                    className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                    Send 6-digit OTP to verify {pendingConfirmEmail}
-                  </button>
                 )}
 
                 <button
@@ -906,7 +942,7 @@ export function FarmerMode({
                 {regNotice && (
                   <div className="p-3 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 text-xs text-[#1B5E20] font-medium space-y-2">
                     <p>{regNotice}</p>
-                    {pendingConfirmEmail && (
+                    {pendingConfirmPhone && (
                       <button
                         type="button"
                         disabled={resendLoading}
@@ -914,12 +950,12 @@ export function FarmerMode({
                         className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#144A18] cursor-pointer disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                        Open OTP screen / Resend code
+                        Open SMS OTP screen / Resend OTP
                       </button>
                     )}
                   </div>
                 )}
-                {!regNotice && pendingConfirmEmail && (
+                {!regNotice && pendingConfirmPhone && (
                   <button
                     type="button"
                     disabled={resendLoading}
@@ -927,7 +963,7 @@ export function FarmerMode({
                     className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                    Send 6-digit OTP to verify {pendingConfirmEmail}
+                    Send 6-digit SMS OTP to verify mobile
                   </button>
                 )}
 
@@ -937,7 +973,7 @@ export function FarmerMode({
                   className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />}
-                  Create Account &amp; Verify Farm
+                  Create Account &amp; Send SMS OTP
                 </button>
               </form>
             )}
@@ -1003,7 +1039,7 @@ export function FarmerMode({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#FEF3C7]">
             <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />
-            <span>Verified Farmer</span>
+            <span>{currentFarmer.verified ? "Mobile Verified Farmer" : "Demo / Pending Farmer"}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">Aadhaar {currentFarmer.aadhaarMasked}</span>
             <span aria-hidden="true">·</span>

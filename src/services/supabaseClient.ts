@@ -244,6 +244,206 @@ export interface SignUpResult {
   user: User | null;
   session: Session | null;
   needsEmailConfirmation: boolean;
+  needsPhoneVerification?: boolean;
+  phoneE164?: string;
+}
+
+/**
+ * Normalizes a 10-digit Indian mobile number (or E.164 string) to E.164 format (+91XXXXXXXXXX).
+ */
+export function normalizeIndianPhoneToE164(raw: string): string {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 10 && /^[6-9]/.test(digits)) {
+    return `+91${digits}`;
+  }
+  if (digits.length === 12 && digits.startsWith("91") && /^[6-9]/.test(digits.slice(2))) {
+    return `+${digits}`;
+  }
+  if (String(raw || "").trim().startsWith("+") && digits.length >= 10 && digits.length <= 15) {
+    return `+${digits}`;
+  }
+  return "";
+}
+
+export function formatMaskedPhone(e164: string): string {
+  const digits = e164.replace(/\D/g, "");
+  if (digits.length >= 10) {
+    const last4 = digits.slice(-4);
+    const prefix = digits.startsWith("91") && digits.length === 12 ? "+91 " : "+";
+    return `${prefix}••••••${last4}`;
+  }
+  return e164;
+}
+
+function mapPhoneAuthError(rawMessage: string, rawCode?: string): string {
+  const msg = (rawMessage || "").toLowerCase();
+  const code = (rawCode || "").toLowerCase();
+
+  if (
+    code === "phone_provider_disabled" ||
+    msg.includes("phone logins are disabled") ||
+    msg.includes("sms provider") ||
+    msg.includes("unsupported phone provider") ||
+    msg.includes("twilio") && msg.includes("missing")
+  ) {
+    return "SMS OTP provider is not enabled in Supabase yet. Enable Phone Auth and configure a free-tier SMS provider or Send SMS Hook in Supabase Dashboard -> Authentication -> Providers -> Phone.";
+  }
+  if (msg.includes("invalid api key") || msg.includes("authenticate") || code === "sms_send_failed") {
+    return "SMS gateway could not send the OTP. Verify the SMS provider credentials in Supabase Auth settings.";
+  }
+  if (code === "over_sms_send_rate_limit" || msg.includes("rate limit") || msg.includes("security purposes") || msg.includes("too many")) {
+    return "Too many OTP requests. Please wait 60 seconds before requesting another SMS code.";
+  }
+  if (code === "otp_expired" || msg.includes("expired") || msg.includes("invalid")) {
+    return "Incorrect or expired OTP code. Please check the 6-digit SMS code or tap Resend OTP for a new code.";
+  }
+  if (code === "phone_not_confirmed" || msg.includes("phone not confirmed")) {
+    return "Your mobile number is not verified yet. Tap 'Verify Mobile with OTP' below to enter your SMS code.";
+  }
+  if (code === "user_already_exists" || msg.includes("already registered") || msg.includes("already exists")) {
+    return "An account with this mobile number already exists. Please switch to Sign In.";
+  }
+  return rawMessage || "Phone authentication request failed.";
+}
+
+/**
+ * Registers a Farmer or Buyer using Supabase Phone Auth (+91 E.164 SMS OTP).
+ * Stores email address in `user_metadata.email` as an unverified account detail —
+ * NEVER sends a clickable email confirmation link and NEVER falsely marks email verified.
+ */
+export async function signUpWithPhoneAndPassword(
+  rawPhone: string,
+  password: string,
+  metadata: {
+    full_name: string;
+    email: string;
+    role: "farmer" | "buyer";
+    location?: string;
+    aadhaar_masked?: string;
+    aadhaar_hash?: string;
+  }
+): Promise<SignUpResult> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+
+  const phoneE164 = normalizeIndianPhoneToE164(rawPhone);
+  if (!phoneE164) {
+    throw new Error("Please enter a valid 10-digit Indian mobile number.");
+  }
+  if (!password || password.length < 6) {
+    throw new Error("Password must be at least 6 characters.");
+  }
+
+  setPendingAuthRole(metadata.role);
+
+  const { data, error } = await supabase.auth.signUp({
+    phone: phoneE164,
+    password,
+    options: {
+      channel: "sms",
+      data: {
+        ...metadata,
+        email: metadata.email.trim().toLowerCase(),
+        phone_number: phoneE164,
+        email_verified_by_app: false,
+      },
+    },
+  });
+
+  if (error) {
+    throw new Error(mapPhoneAuthError(error.message, error.code));
+  }
+
+  if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+    throw new Error("An account with this mobile number already exists. Please switch to Sign In.");
+  }
+
+  return {
+    user: data.user ?? null,
+    session: data.session ?? null,
+    needsEmailConfirmation: false,
+    needsPhoneVerification: !data.session,
+    phoneE164,
+  };
+}
+
+export async function signInWithPhoneAndPassword(rawPhone: string, password: string): Promise<User> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const phoneE164 = normalizeIndianPhoneToE164(rawPhone);
+  if (!phoneE164) {
+    throw new Error("Please enter a valid 10-digit Indian mobile number.");
+  }
+  const { data, error } = await supabase.auth.signInWithPassword({
+    phone: phoneE164,
+    password,
+  });
+  if (error || !data.user) {
+    throw new Error(mapPhoneAuthError(error?.message || "Unable to sign in.", error?.code));
+  }
+  return data.user;
+}
+
+/**
+ * Verifies the 6-digit SMS OTP generated and validated securely by Supabase Auth.
+ * Marks the user's phone number as verified and establishes a persistent session.
+ */
+export async function verifyPhoneSmsOtp(
+  rawPhone: string,
+  rawToken: string
+): Promise<{ user: User; session: Session | null }> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+
+  const phoneE164 = normalizeIndianPhoneToE164(rawPhone);
+  const token = rawToken.replace(/\D/g, "");
+
+  if (!phoneE164) {
+    throw new Error("Invalid mobile number.");
+  }
+  if (token.length !== 6) {
+    throw new Error("Please enter the 6-digit OTP sent to your mobile number.");
+  }
+
+  const { data, error } = await supabase.auth.verifyOtp({
+    phone: phoneE164,
+    token,
+    type: "sms",
+  });
+
+  if (error) {
+    throw new Error(mapPhoneAuthError(error.message, error.code));
+  }
+
+  const verifiedUser = data.session?.user || data.user;
+  if (!verifiedUser) {
+    throw new Error("OTP verification did not return a user session. Please try again.");
+  }
+
+  clearPendingAuthRole();
+  return {
+    user: verifiedUser,
+    session: data.session ?? null,
+  };
+}
+
+export async function resendPhoneSmsOtp(rawPhone: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+
+  const phoneE164 = normalizeIndianPhoneToE164(rawPhone);
+  if (!phoneE164) {
+    throw new Error("Please enter a valid 10-digit Indian mobile number.");
+  }
+
+  const { error } = await supabase.auth.resend({
+    type: "sms",
+    phone: phoneE164,
+  });
+
+  if (error) {
+    throw new Error(mapPhoneAuthError(error.message, error.code));
+  }
 }
 
 export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
@@ -418,18 +618,20 @@ export function resolveUserRole(user: User | null | undefined): "farmer" | "buye
 
 export function buildFarmerProfileFromUser(user: User): FarmerProfile {
   const meta = (user.user_metadata || {}) as Record<string, unknown>;
-  const email = user.email || "";
+  const contactEmail = String(user.email || meta.email || "");
+  const phoneNumber = String(user.phone || meta.phone_number || "");
+  const isVerified = Boolean(user.phone_confirmed_at || user.email_confirmed_at);
   return {
     farmerId: user.id,
     ownerUid: user.id,
-    fullName: String(meta.full_name || meta.name || email.split("@")[0] || "HappyFarm Farmer"),
-    email,
-    phoneNumber: String(meta.phone_number || ""),
+    fullName: String(meta.full_name || meta.name || contactEmail.split("@")[0] || "HappyFarm Farmer"),
+    email: contactEmail,
+    phoneNumber,
     aadhaarMasked: String(meta.aadhaar_masked || "XXXX-XXXX-0000"),
     aadhaarHash: String(meta.aadhaar_hash || ""),
     location: String(meta.location || "India"),
-    verified: Boolean(user.email_confirmed_at),
-    accountStatus: user.email_confirmed_at ? "verified" : "pending",
+    verified: isVerified,
+    accountStatus: isVerified ? "verified" : "pending",
     liveStatus: "Online Now",
     blurryRejections: 0,
     lastSeen: new Date().toISOString(),
@@ -439,13 +641,14 @@ export function buildFarmerProfileFromUser(user: User): FarmerProfile {
 
 export function buildBuyerProfileFromUser(user: User): BuyerProfile {
   const meta = (user.user_metadata || {}) as Record<string, unknown>;
-  const email = user.email || "";
+  const contactEmail = String(user.email || meta.email || "");
+  const phoneNumber = user.phone || (meta.phone_number ? String(meta.phone_number) : undefined);
   return {
     buyerId: user.id,
     ownerUid: user.id,
-    fullName: String(meta.full_name || meta.name || email.split("@")[0] || "HappyFarm Buyer"),
-    email,
-    phoneNumber: meta.phone_number ? String(meta.phone_number) : undefined,
+    fullName: String(meta.full_name || meta.name || contactEmail.split("@")[0] || "HappyFarm Buyer"),
+    email: contactEmail,
+    phoneNumber,
     liveStatus: "Online Now",
     lastSeen: new Date().toISOString(),
     createdAt: user.created_at || new Date().toISOString(),
