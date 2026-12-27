@@ -28,14 +28,12 @@ import { DEMO_BUYER_SEED, HERO_BANNER_IMAGE } from "../data/initialListings";
 import {
   buildBuyerProfileFromUser,
   isSupabaseConfigured,
-  normalizeIndianPhoneToE164,
-  resendPhoneSmsOtp,
+  resendSignupEmailOtp,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
-  signInWithPhoneAndPassword,
-  signUpWithPhoneAndPassword,
+  signUpWithEmailPassword,
 } from "../services/supabaseClient";
-import { PhoneOtpVerification } from "./PhoneOtpVerification";
+import { EmailOtpVerification } from "./EmailOtpVerification";
 import type {
   AgroTwinReport,
   BuyerProfile,
@@ -134,15 +132,13 @@ export function CustomerMode({
   const [fbText, setFbText] = useState("");
 
   const [buyerAuthMode, setBuyerAuthMode] = useState<"signup" | "signin">("signup");
-  const [buyerSignInMode, setBuyerSignInMode] = useState<"phone" | "email">("phone");
   const [buyerName, setBuyerName] = useState("");
   const [buyerEmail, setBuyerEmail] = useState("");
-  const [buyerPhone, setBuyerPhone] = useState("");
   const [buyerPassword, setBuyerPassword] = useState("");
   const [buyerAuthLoading, setBuyerAuthLoading] = useState(false);
   const [buyerAuthError, setBuyerAuthError] = useState<string | null>(null);
   const [buyerAuthNotice, setBuyerAuthNotice] = useState<string | null>(null);
-  const [pendingBuyerPhone, setPendingBuyerPhone] = useState<string | null>(null);
+  const [pendingBuyerEmail, setPendingBuyerEmail] = useState<string | null>(null);
   const [showBuyerOtp, setShowBuyerOtp] = useState(false);
   const [buyerResendLoading, setBuyerResendLoading] = useState(false);
   const [regOpen, setRegOpen] = useState(false);
@@ -169,8 +165,13 @@ export function CustomerMode({
     e.preventDefault();
     setBuyerAuthError(null);
     setBuyerAuthNotice(null);
-    setPendingBuyerPhone(null);
+    setPendingBuyerEmail(null);
 
+    const email = buyerEmail.trim().toLowerCase();
+    if (!email.includes("@")) {
+      setBuyerAuthError("Please enter a valid email address.");
+      return;
+    }
     if (buyerPassword.length < 6) {
       setBuyerAuthError("Password must be at least 6 characters.");
       return;
@@ -184,22 +185,7 @@ export function CustomerMode({
     setBuyerAuthLoading(true);
     try {
       if (buyerAuthMode === "signin") {
-        let user;
-        if (buyerSignInMode === "phone") {
-          const phoneE164 = normalizeIndianPhoneToE164(buyerPhone);
-          if (!phoneE164) {
-            setBuyerAuthError("Please enter a valid 10-digit Indian mobile number.");
-            return;
-          }
-          user = await signInWithPhoneAndPassword(phoneE164, buyerPassword);
-        } else {
-          const email = buyerEmail.trim().toLowerCase();
-          if (!email.includes("@")) {
-            setBuyerAuthError("Please enter a valid email address.");
-            return;
-          }
-          user = await signInWithEmailPassword(email, buyerPassword);
-        }
+        const user = await signInWithEmailPassword(email, buyerPassword);
         await onRegisterBuyer(buildBuyerProfileFromUser(user));
         setRegOpen(false);
         setBuyerPassword("");
@@ -207,33 +193,22 @@ export function CustomerMode({
       }
 
       const name = buyerName.trim();
-      const email = buyerEmail.trim().toLowerCase();
-      const phoneE164 = normalizeIndianPhoneToE164(buyerPhone);
       if (name.length < 2) {
         setBuyerAuthError("Please enter your full name.");
         return;
       }
-      if (!email.includes("@")) {
-        setBuyerAuthError("Please enter a valid email address.");
-        return;
-      }
-      if (!phoneE164) {
-        setBuyerAuthError("Please enter a valid 10-digit Indian mobile number.");
-        return;
-      }
 
-      const result = await signUpWithPhoneAndPassword(phoneE164, buyerPassword, {
+      const result = await signUpWithEmailPassword(email, buyerPassword, {
         full_name: name,
-        email,
         role: "buyer",
       });
       setBuyerPassword("");
 
-      if (result.needsPhoneVerification || !result.user || !result.session) {
-        setPendingBuyerPhone(phoneE164);
+      if (result.needsEmailConfirmation || !result.user || !result.session) {
+        setPendingBuyerEmail(email);
         setShowBuyerOtp(true);
         setBuyerAuthNotice(
-          `We sent a 6-digit OTP via SMS to your mobile number. Enter it below within 5 minutes.`
+          `We sent a 6-digit verification code to ${email}. Enter it below to verify your buyer account.`
         );
         return;
       }
@@ -242,13 +217,11 @@ export function CustomerMode({
       setRegOpen(false);
       setBuyerName("");
       setBuyerEmail("");
-      setBuyerPhone("");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Authentication failed.";
       setBuyerAuthError(msg);
-      if (/not verified|not confirmed/i.test(msg) && buyerSignInMode === "phone") {
-        const phoneE164 = normalizeIndianPhoneToE164(buyerPhone);
-        if (phoneE164) setPendingBuyerPhone(phoneE164);
+      if (/not confirmed/i.test(msg)) {
+        setPendingBuyerEmail(email);
       }
     } finally {
       setBuyerAuthLoading(false);
@@ -256,22 +229,22 @@ export function CustomerMode({
   };
 
   const handleBuyerResend = async () => {
-    const phoneE164 = pendingBuyerPhone || normalizeIndianPhoneToE164(buyerPhone);
-    if (!phoneE164) {
-      setBuyerAuthError("Enter your registered 10-digit mobile number first.");
+    const email = (pendingBuyerEmail || buyerEmail).trim().toLowerCase();
+    if (!email || !email.includes("@")) {
+      setBuyerAuthError("Enter your registered email address first.");
       return;
     }
     setBuyerResendLoading(true);
     setBuyerAuthError(null);
     try {
-      await resendPhoneSmsOtp(phoneE164);
-      setPendingBuyerPhone(phoneE164);
+      await resendSignupEmailOtp(email);
+      setPendingBuyerEmail(email);
       setShowBuyerOtp(true);
       setBuyerAuthNotice(
-        `A fresh 6-digit OTP has been sent via SMS to your mobile number. Enter it below within 5 minutes.`
+        `A fresh 6-digit verification code has been sent to ${email}. Enter it below to verify your account.`
       );
     } catch (err) {
-      setBuyerAuthError(err instanceof Error ? err.message : "Could not resend SMS OTP.");
+      setBuyerAuthError(err instanceof Error ? err.message : "Could not resend OTP code.");
     } finally {
       setBuyerResendLoading(false);
     }
@@ -366,26 +339,25 @@ export function CustomerMode({
             </div>
           )}
 
-          {!currentBuyer && regOpen && showBuyerOtp && pendingBuyerPhone && (
+          {!currentBuyer && regOpen && showBuyerOtp && pendingBuyerEmail && (
             <div className="bg-white border border-[#0284C7]/35 rounded-2xl p-5 sm:p-6 max-w-md mx-auto shadow-sm">
-              <PhoneOtpVerification
-                phoneE164={pendingBuyerPhone}
+              <EmailOtpVerification
+                email={pendingBuyerEmail}
                 role="buyer"
                 initialNotice={buyerAuthNotice || undefined}
                 onVerified={async (verifiedUser, session) => {
                   setShowBuyerOtp(false);
-                  setPendingBuyerPhone(null);
+                  setPendingBuyerEmail(null);
                   setBuyerAuthError(null);
                   if (session) {
                     await onRegisterBuyer(buildBuyerProfileFromUser(verifiedUser));
                     setRegOpen(false);
                     setBuyerName("");
                     setBuyerEmail("");
-                    setBuyerPhone("");
                   } else {
                     setBuyerAuthMode("signin");
-                    setBuyerSignInMode("phone");
-                    setBuyerAuthNotice("Mobile verified! Sign in with your mobile number and password.");
+                    setBuyerEmail(verifiedUser.email || pendingBuyerEmail);
+                    setBuyerAuthNotice("Email verified! Sign in with your password to continue.");
                   }
                 }}
                 onCancel={() => {
@@ -398,63 +370,34 @@ export function CustomerMode({
 
           {!currentBuyer && regOpen && !showBuyerOtp && (
             <div className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 sm:p-5 space-y-4 shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD]">
-                  <button
-                    type="button"
-                    onClick={() => { setBuyerAuthMode("signup"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
-                    className={`px-3 min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
-                      buyerAuthMode === "signup"
-                        ? "bg-[#0F4C81] text-white"
-                        : "text-[#335C7A] hover:text-[#0F4C81]"
-                    }`}
-                  >
-                    New Buyer Sign Up
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setBuyerAuthMode("signin"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
-                    className={`px-3 min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
-                      buyerAuthMode === "signin"
-                        ? "bg-[#0F4C81] text-white"
-                        : "text-[#335C7A] hover:text-[#0F4C81]"
-                    }`}
-                  >
-                    Sign In
-                  </button>
-                </div>
-
-                {buyerAuthMode === "signin" && (
-                  <div className="flex items-center gap-1.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => { setBuyerSignInMode("phone"); setBuyerAuthError(null); }}
-                      className={`px-2.5 py-1 rounded-md border font-semibold cursor-pointer ${
-                        buyerSignInMode === "phone"
-                          ? "bg-[#E0F2FE] border-[#0284C7]/40 text-[#0F4C81]"
-                          : "bg-white border-[#BAE6FD] text-[#335C7A]"
-                      }`}
-                    >
-                      Mobile
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setBuyerSignInMode("email"); setBuyerAuthError(null); }}
-                      className={`px-2.5 py-1 rounded-md border font-semibold cursor-pointer ${
-                        buyerSignInMode === "email"
-                          ? "bg-[#E0F2FE] border-[#0284C7]/40 text-[#0F4C81]"
-                          : "bg-white border-[#BAE6FD] text-[#335C7A]"
-                      }`}
-                    >
-                      Email
-                    </button>
-                  </div>
-                )}
+              <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] max-w-xs">
+                <button
+                  type="button"
+                  onClick={() => { setBuyerAuthMode("signup"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
+                  className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
+                    buyerAuthMode === "signup"
+                      ? "bg-[#0F4C81] text-white"
+                      : "text-[#335C7A] hover:text-[#0F4C81]"
+                  }`}
+                >
+                  New Buyer Sign Up
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setBuyerAuthMode("signin"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
+                  className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
+                    buyerAuthMode === "signin"
+                      ? "bg-[#0F4C81] text-white"
+                      : "text-[#335C7A] hover:text-[#0F4C81]"
+                  }`}
+                >
+                  Sign In
+                </button>
               </div>
 
               <form
                 onSubmit={handleBuyerSubmit}
-                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end"
               >
                 {buyerAuthMode === "signup" && (
                   <div>
@@ -472,40 +415,20 @@ export function CustomerMode({
                     />
                   </div>
                 )}
-                {(buyerAuthMode === "signup" || buyerSignInMode === "email") && (
-                  <div>
-                    <label htmlFor="b-email" className="block text-xs font-medium text-[#335C7A] mb-1">
-                      Email Address
-                    </label>
-                    <input
-                      id="b-email"
-                      type="email"
-                      required
-                      value={buyerEmail}
-                      onChange={(e) => setBuyerEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
-                    />
-                  </div>
-                )}
-                {(buyerAuthMode === "signup" || buyerSignInMode === "phone") && (
-                  <div>
-                    <label htmlFor="b-phone" className="block text-xs font-medium text-[#335C7A] mb-1">
-                      Mobile (+91)
-                    </label>
-                    <input
-                      id="b-phone"
-                      type="tel"
-                      inputMode="numeric"
-                      maxLength={10}
-                      required
-                      value={buyerPhone}
-                      onChange={(e) => setBuyerPhone(e.target.value.replace(/\D/g, "").slice(0, 10))}
-                      placeholder="9876543210"
-                      className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm tabular-nums focus:outline-none focus:border-[#0284C7]"
-                    />
-                  </div>
-                )}
+                <div>
+                  <label htmlFor="b-email" className="block text-xs font-medium text-[#335C7A] mb-1">
+                    Email Address
+                  </label>
+                  <input
+                    id="b-email"
+                    type="email"
+                    required
+                    value={buyerEmail}
+                    onChange={(e) => setBuyerEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                  />
+                </div>
                 <div>
                   <label htmlFor="b-pass" className="block text-xs font-medium text-[#335C7A] mb-1">
                     Password (min 6 chars)
@@ -527,14 +450,14 @@ export function CustomerMode({
                   className="min-h-[42px] px-4 rounded-lg bg-[#0F4C81] hover:bg-[#0A3A63] disabled:bg-slate-300 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {buyerAuthLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {buyerAuthMode === "signup" ? "Send SMS OTP" : "Sign In"}
+                  {buyerAuthMode === "signup" ? "Send Email OTP" : "Sign In"}
                 </button>
               </form>
 
               {buyerAuthError && (
                 <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium space-y-2">
                   <p>{buyerAuthError}</p>
-                  {pendingBuyerPhone && (
+                  {pendingBuyerEmail && (
                     <button
                       type="button"
                       disabled={buyerResendLoading}
@@ -542,7 +465,7 @@ export function CustomerMode({
                       className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#0F4C81] cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
-                      Verify mobile with SMS OTP
+                      Verify email with 6-digit OTP
                     </button>
                   )}
                 </div>
@@ -551,7 +474,7 @@ export function CustomerMode({
               {buyerAuthNotice && (
                 <div className="p-3 rounded-xl bg-[#E0F2FE] border border-[#0284C7]/30 text-xs text-[#0F4C81] font-medium space-y-2">
                   <p>{buyerAuthNotice}</p>
-                  {pendingBuyerPhone && (
+                  {pendingBuyerEmail && (
                     <button
                       type="button"
                       disabled={buyerResendLoading}
@@ -559,7 +482,7 @@ export function CustomerMode({
                       className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
-                      Open SMS OTP screen / Resend OTP
+                      Open OTP screen / Resend OTP
                     </button>
                   )}
                 </div>
@@ -574,7 +497,7 @@ export function CustomerMode({
                   Continue with Google
                 </button>
                 <span className="text-[11px] text-[#335C7A]">
-                  Verified by 6-digit SMS OTP sent to your mobile — no email confirmation link.
+                  Verified by 6-digit email OTP — no confirmation link required.
                 </span>
               </div>
             </div>

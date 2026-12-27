@@ -35,11 +35,6 @@ import {
 } from "./server/sarvamClient.ts";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "./server/supabaseAdmin.ts";
 import {
-  dispatchSmsOtpViaProvider,
-  getSmsProviderStatus,
-  verifySupabaseHookSignature,
-} from "./server/smsOtpService.ts";
-import {
   getVoiceAgentStatus,
   IN_APP_FEEDBACK_QUESTIONS,
   saveInAppVoiceFeedbackSession,
@@ -76,16 +71,7 @@ const SOFT_LIGHTING_TIP =
   "Tip: Lighting/focus is slightly soft—use a phone rear camera in brighter light for an even higher confidence score.";
 
 const app = express();
-app.use(
-  express.json({
-    limit: "15mb",
-    verify: (req: any, _res, buf) => {
-      if (req.originalUrl?.startsWith("/api/auth/send-sms-hook")) {
-        req.rawBody = buf.toString("utf8");
-      }
-    },
-  })
-);
+app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ extended: false }));
 
 // ---- Platform Integration Status (No Secrets Exposed) ----
@@ -861,36 +847,6 @@ app.post("/api/orders/:orderId/cancel", async (req, res) => {
   } catch (err: any) {
     console.error("[cancel] Error:", err?.message || err);
     return res.status(500).json({ error: err?.message || "Failed to cancel order." });
-  }
-});
-
-// ---- Free/Affordable SMS OTP Status & Supabase Send SMS Hook ----
-app.get("/api/auth/sms-status", (_req, res) => {
-  return res.json(getSmsProviderStatus());
-});
-
-app.post("/api/auth/send-sms-hook", async (req: any, res) => {
-  try {
-    const rawBody = typeof req.rawBody === "string" ? req.rawBody : JSON.stringify(req.body ?? {});
-    const isValidSig = verifySupabaseHookSignature(rawBody, {
-      webhookId: req.header("webhook-id"),
-      webhookTimestamp: req.header("webhook-timestamp"),
-      webhookSignature: req.header("webhook-signature"),
-    });
-    if (!isValidSig) {
-      return res.status(401).json({ error: { message: "Invalid webhook signature." } });
-    }
-
-    const phone = String(req.body?.user?.phone || req.body?.phone || "").trim();
-    const otp = String(req.body?.sms?.otp || req.body?.otp || "").trim();
-    // SECURITY: Never log `otp` anywhere
-    const result = await dispatchSmsOtpViaProvider(phone, otp);
-    if (!result.ok) {
-      return res.status(result.status).json({ error: { message: result.error || "SMS send failed." } });
-    }
-    return res.status(200).json({ ok: true, provider: result.provider });
-  } catch (err: any) {
-    return res.status(500).json({ error: { message: err?.message || "SMS hook error." } });
   }
 });
 
