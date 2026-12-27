@@ -7,7 +7,11 @@ import type {
   ProduceListing,
   ProductIntelligence,
 } from "../types";
-import { compressImageForAI, safeParseJsonResponse } from "../utils/security";
+import {
+  compressImageForAI,
+  extractReadableErrorMessage,
+  safeParseJsonResponse,
+} from "../utils/security";
 
 export const GEMINI_API_KEY_STORAGE_KEY = "happyfarm_gemini_api_key_v1";
 
@@ -100,28 +104,52 @@ async function callGeminiDirectJson<T>(
   }
   parts.push({ text: promptText });
 
-  const models = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-flash-latest"];
+  const models = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+  ];
   let lastError = "Unable to reach Gemini Vision API.";
 
   for (const model of models) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: "application/json",
-        },
-      }),
-    });
+    let resp: Response;
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: "user", parts }],
+          generationConfig: {
+            temperature: 0.2,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+    } catch (netErr) {
+      lastError = extractReadableErrorMessage(netErr, "Network error reaching Gemini Vision API.");
+      console.warn(`[HappyFarm AI] Direct ${model} network error:`, lastError);
+      continue;
+    }
 
     const parsedResp = await safeParseJsonResponse<any>(resp);
     if (!parsedResp.ok) {
-      lastError = parsedResp.error || `Gemini API HTTP ${resp.status}`;
-      if (resp.status === 404 && model !== models[models.length - 1]) {
+      lastError = extractReadableErrorMessage(
+        parsedResp.error || parsedResp.data,
+        `Gemini API returned HTTP ${resp.status}`
+      );
+      console.warn(`[HappyFarm AI] Direct ${model} HTTP ${resp.status}:`, lastError);
+      // Retry fallback models on 404 (deprecated/not found), 503 (high demand), or 500/502/504
+      const canFallback =
+        resp.status === 404 ||
+        resp.status === 503 ||
+        resp.status === 500 ||
+        resp.status === 502 ||
+        resp.status === 504 ||
+        /high demand|unavailable|no longer available|not.?found/i.test(lastError);
+      if (canFallback && model !== models[models.length - 1]) {
         continue;
       }
       throw new Error(lastError);
@@ -134,12 +162,14 @@ async function callGeminiDirectJson<T>(
         .trim() || "";
 
     if (!text) {
-      lastError = "Gemini Vision returned an empty response.";
+      lastError = "Gemini Vision returned an empty response. Please retake the crop photo and retry.";
+      console.warn(`[HappyFarm AI] Direct ${model} returned empty text.`);
       continue;
     }
 
     const jsonStr = extractJsonObject(text);
-    return JSON.parse(jsonStr) as T;
+    const parsedJson = JSON.parse(jsonStr) as Record<string, unknown>;
+    return { ...parsedJson, model_used: model } as T;
   }
 
   throw new Error(lastError);
@@ -177,7 +207,10 @@ function normalizeProduceResult(raw: Partial<ProduceEvaluationResult>): ProduceE
     };
   }
 
-  const rawHealth = Math.round(Number(raw.quality_score ?? raw.health_score) || 75);
+  const numericRaw = Number(raw.quality_score ?? raw.health_score);
+  // Defensively handle if a model ever outputs a 0-10 score instead of 0-100
+  const scaledRaw = Number.isFinite(numericRaw) && numericRaw > 0 && numericRaw <= 10 ? numericRaw * 10 : numericRaw;
+  const rawHealth = Math.round(Number.isFinite(scaledRaw) && scaledRaw > 0 ? scaledRaw : 75);
   const unsafe = raw.edibility_status === "Not Safe to Sell" || rawHealth < 40;
   const needsLight = Boolean(raw.needs_better_lighting_or_focus);
 
@@ -293,18 +326,24 @@ export async function evaluateProduceWithAI(
     serverStatus = resp.status;
     const parsed = await safeParseJsonResponse<ProduceEvaluationResult>(resp);
     if (parsed.ok && parsed.data) {
+      console.info("[HappyFarm AI] Crop quality report generated via backend.", {
+        crop: parsed.data.crop_name,
+        model: parsed.data.model_used,
+      });
       return normalizeProduceResult(parsed.data);
     }
-    serverFailure = parsed.error || `API HTTP ${parsed.status}`;
+    serverFailure = extractReadableErrorMessage(parsed.error || parsed.data, `API HTTP ${parsed.status}`);
+    console.warn(`[HappyFarm AI] Backend /api/evaluate-produce returned ${serverStatus}:`, serverFailure);
     // Don't swallow explicit image validation (400/413) or rate-limit (429) errors from server
     if (serverStatus === 400 || serverStatus === 413 || serverStatus === 429) {
       throw new Error(serverFailure);
     }
   } catch (err) {
     if (serverStatus === 400 || serverStatus === 413 || serverStatus === 429) {
-      throw err instanceof Error ? err : new Error(serverFailure);
+      throw new Error(extractReadableErrorMessage(err, serverFailure));
     }
-    serverFailure = err instanceof Error ? err.message : "Network error reaching /api/evaluate-produce";
+    serverFailure = extractReadableErrorMessage(err, "Network error reaching /api/evaluate-produce");
+    console.warn("[HappyFarm AI] Backend /api/evaluate-produce unreachable:", serverFailure);
   }
 
   // 2. Optional client-side Gemini Vision fallback ONLY when VITE_GEMINI_API_KEY is explicitly configured
@@ -357,11 +396,16 @@ Return JSON with exact keys:
   "clarity_feedback": string,
   "crop_name": string,
   "category": "Vegetable" | "Fruit" | "Grain" | "Leafy Greens" | "Spice / Root" | "Cash Crop / Cotton" | "Pulse / Legume",
-  "health_score": number,
+  "health_score": integer (0-100),
+  "quality_score": integer (0-100),
   "quality_grade": "Grade A: Premium Fresh" | "Grade B: Good / Ripe" | "Grade C: Fair / Quick Sale" | "Rejected",
   "edibility_status": "Safe & Healthy to Eat" | "Consume Soon" | "Not Safe to Sell",
   "is_sellable": boolean,
+  "visible_defects": string[],
+  "freshness_assessment": string,
+  "cleanliness": string,
   "inspection_points": string[],
+  "detailed_inspection_report": string,
   "estimated_price_min_inr": number,
   "estimated_price_max_inr": number,
   "estimated_price_suggested_inr": number,

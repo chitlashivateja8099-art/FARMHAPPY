@@ -177,9 +177,77 @@ export function prepareCleanImageForAI(
 }
 
 /**
+ * Safely extracts a readable error message from strings, Error instances,
+ * flat API errors ({ error: "..." }), nested JSON errors (e.g. Gemini REST
+ * { error: { code, message, status } }), or error arrays.
+ * Guarantees users NEVER see "[object Object]".
+ */
+export function extractReadableErrorMessage(
+  value: unknown,
+  fallback = "An unexpected error occurred. Please try again."
+): string {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === "[object Object]") return fallback;
+    return trimmed;
+  }
+
+  if (value instanceof Error) {
+    const msg = (value.message || "").trim();
+    if (!msg || msg === "[object Object]") return fallback;
+    return msg;
+  }
+
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+
+    // Nested `error` object or string (e.g. Google Gemini { error: { message, status } })
+    if ("error" in obj && obj.error !== undefined && obj.error !== null) {
+      if (typeof obj.error === "string" && obj.error.trim() && obj.error.trim() !== "[object Object]") {
+        return obj.error.trim();
+      }
+      if (typeof obj.error === "object") {
+        const inner = obj.error as Record<string, unknown>;
+        if (typeof inner.message === "string" && inner.message.trim()) {
+          const codeTag = inner.status || inner.code;
+          return codeTag
+            ? `${inner.message.trim()} (${String(codeTag)})`
+            : inner.message.trim();
+        }
+        return extractReadableErrorMessage(inner, fallback);
+      }
+    }
+
+    if (typeof obj.message === "string" && obj.message.trim() && obj.message.trim() !== "[object Object]") {
+      return obj.message.trim();
+    }
+
+    if (typeof obj.detail === "string" && obj.detail.trim()) {
+      return obj.detail.trim();
+    }
+
+    if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+      return extractReadableErrorMessage(obj.errors[0], fallback);
+    }
+
+    try {
+      const json = JSON.stringify(obj);
+      if (json && json !== "{}" && json !== "[]") {
+        return json.slice(0, 260);
+      }
+    } catch {
+      // Ignore circular reference errors
+    }
+  }
+
+  return fallback;
+}
+
+/**
  * Safely reads a Fetch Response as text before JSON.parse so plain-text / HTML
  * error responses (like Vercel's 404 "The page could not be found") never crash
- * the UI with SyntaxError: Unexpected token 'T'.
+ * the UI with SyntaxError: Unexpected token 'T' and nested JSON errors never
+ * render as "[object Object]".
  */
 export async function safeParseJsonResponse<T = any>(
   response: Response
@@ -197,10 +265,9 @@ export async function safeParseJsonResponse<T = any>(
   }
 
   if (!response.ok) {
-    const serverMsg =
-      data && typeof data === "object" && "error" in data
-        ? String((data as { error?: unknown }).error || "")
-        : "";
+    const serverMsg = data
+      ? extractReadableErrorMessage(data, "")
+      : "";
     return {
       ok: false,
       status: response.status,

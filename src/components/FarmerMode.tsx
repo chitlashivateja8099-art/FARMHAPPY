@@ -55,6 +55,7 @@ import type {
   ProduceListing,
 } from "../types";
 import {
+  extractReadableErrorMessage,
   formatInr,
   isValidAadhaar,
   isValidEmail,
@@ -176,6 +177,7 @@ export function FarmerMode({
   const [farmLocation, setFarmLocation] = useState(currentFarmer?.location || "");
 
   const [isEvaluating, setIsEvaluating] = useState(false);
+  const evaluatingRef = useRef(false);
   const [evalError, setEvalError] = useState<string | null>(null);
   const [evaluation, setEvaluation] = useState<ProduceEvaluationResult | null>(null);
 
@@ -480,14 +482,15 @@ export function FarmerMode({
   };
 
   const handleEvaluateProduce = async () => {
-    if (!cleanImageUrl || !currentFarmer) return;
+    if (!cleanImageUrl || !currentFarmer || evaluatingRef.current) return;
+    evaluatingRef.current = true;
     setIsEvaluating(true);
     setEvalError(null);
     setEvaluation(null);
     setPublishedBanner(null);
 
     try {
-      // Compress to max 800px / JPEG 0.75 + safe text-first JSON parsing + client Gemini fallback
+      // Compress to max 800px / JPEG 0.75 + safe text-first JSON parsing + fallback model retry
       const result = await evaluateProduceWithAI({
         imageDataUrl: cleanImageUrl,
         cropHint: cropHint.trim(),
@@ -527,9 +530,15 @@ export function FarmerMode({
         setFinalCropName(cropHint.trim() || result.crop_name || "Fresh Harvest");
         setFinalPriceInr(result.estimated_price_suggested_inr || result.estimated_price_min_inr || 40);
       }
-    } catch (err: any) {
-      setEvalError(err?.message || "Could not reach the quality inspector. Please retry.");
+    } catch (err: unknown) {
+      const safeMsg = extractReadableErrorMessage(
+        err,
+        "Could not complete the AI crop quality check. Please retry in a moment."
+      );
+      console.error("[HappyFarm AI] Evaluation error:", safeMsg);
+      setEvalError(safeMsg);
     } finally {
+      evaluatingRef.current = false;
       setIsEvaluating(false);
     }
   };
@@ -1688,7 +1697,7 @@ export function FarmerMode({
 
               <div className="p-4 rounded-xl bg-[#FAF7F0] border border-[#E5E0D5] space-y-3">
                 <div className="flex justify-between text-xs">
-                  <span className="text-[#506154]">AI fair estimate</span>
+                  <span className="text-[#506154]">AI estimated market price (estimate only)</span>
                   <span className="font-semibold tabular-nums">₹{evaluation.estimated_price_min_inr}–₹{evaluation.estimated_price_max_inr}/kg</span>
                 </div>
                 <div className="grid grid-cols-2 gap-3">

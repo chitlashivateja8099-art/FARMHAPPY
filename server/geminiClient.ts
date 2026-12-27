@@ -9,7 +9,12 @@ import {
 
 const PLACEHOLDER_PATTERN = /^(MY_GEMINI_API_KEY|your_.*|REPLACE_ME.*|xxx.*)$/i;
 
-const PREFERRED_MODELS = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-flash-latest"] as const;
+const PREFERRED_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-flash-lite-latest",
+  "gemini-flash-latest",
+] as const;
 
 export const ALLOWED_IMAGE_MIMES = new Set([
   "image/jpeg",
@@ -169,9 +174,19 @@ export function mapGeminiError(err: unknown): { status: number; message: string;
     return { status: err.status, message: err.message, code: err.code };
   }
 
-  const anyErr = err as { status?: number; statusCode?: number; code?: string; message?: string };
-  const statusNum = Number(anyErr?.status || anyErr?.statusCode || 0);
-  const rawMsg = String(anyErr?.message || err || "Gemini API error");
+  const anyErr = err as {
+    status?: number;
+    statusCode?: number;
+    code?: string;
+    message?: string;
+    error?: { message?: string; status?: string; code?: number };
+  };
+  const statusNum = Number(anyErr?.status || anyErr?.statusCode || anyErr?.error?.code || 0);
+  const rawCandidate = anyErr?.error?.message || anyErr?.message || (typeof err === "string" ? err : "");
+  const rawMsg =
+    rawCandidate && rawCandidate !== "[object Object]"
+      ? String(rawCandidate)
+      : "Gemini API error";
 
   if (statusNum === 429 || /quota|rate.?limit|resource_exhausted/i.test(rawMsg)) {
     return {
@@ -263,10 +278,11 @@ export async function generateGeminiJson<T>(options: {
       lastError = err;
       const statusNum = Number(err?.status || err?.statusCode || 0);
       const msg = String(err?.message || "");
+      console.warn(`[Gemini][${model}] Attempt failed (status=${statusNum || "err"}): ${msg.slice(0, 140)}`);
       const isModelUnavailable =
         statusNum === 404 ||
         statusNum === 503 ||
-        /not.?found|model .* is not supported|high demand|UNAVAILABLE/i.test(msg);
+        /not.?found|no longer available|model .* is not supported|high demand|UNAVAILABLE/i.test(msg);
       if (isModelUnavailable && model !== PREFERRED_MODELS[PREFERRED_MODELS.length - 1]) {
         continue;
       }
