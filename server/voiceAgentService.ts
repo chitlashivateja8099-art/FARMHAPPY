@@ -206,7 +206,10 @@ export async function saveInAppVoiceFeedbackSession(params: {
           transcript: params.transcript,
           current_question_index: params.transcript.length,
           ai_summary: summary.aiSummary,
-          satisfaction_score: summary.satisfactionScore || null,
+          satisfaction_score:
+            summary.aiProviderUsed === "sarvam-105b" || typeof params.manualRating === "number"
+              ? summary.satisfactionScore
+              : null,
           completed_at: new Date().toISOString(),
         })
         .select("call_id")
@@ -226,7 +229,10 @@ export async function saveInAppVoiceFeedbackSession(params: {
         farmer_experience: summary.farmerExperience,
         would_purchase_again: summary.wouldPurchaseAgain,
         suggestions: summary.suggestions,
-        satisfaction_score: summary.satisfactionScore || null,
+        satisfaction_score:
+          summary.aiProviderUsed === "sarvam-105b" || typeof params.manualRating === "number"
+            ? summary.satisfactionScore
+            : null,
         ai_summary: summary.aiSummary,
       });
       savedToSupabase = true;

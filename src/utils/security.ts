@@ -14,6 +14,57 @@ export function isValidEmail(input: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.trim());
 }
 
+export function validatePasswordStrength(password: string): {
+  valid: boolean;
+  message?: string;
+} {
+  if (!password || password.length < 8) {
+    return { valid: false, message: "Password must be at least 8 characters long." };
+  }
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+    return {
+      valid: false,
+      message: "Password must include uppercase, lowercase, and at least one number.",
+    };
+  }
+  return { valid: true };
+}
+
+export const ALLOWED_UPLOAD_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+export const MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB before compression
+
+export function validateImageFile(file: { type?: string; size?: number; name?: string }): {
+  valid: boolean;
+  error?: string;
+} {
+  const mime = (file.type || "").trim().toLowerCase();
+  if (!mime || !ALLOWED_UPLOAD_IMAGE_MIMES.has(mime)) {
+    return {
+      valid: false,
+      error: "Please select a valid image file (JPEG, PNG, WebP, or GIF).",
+    };
+  }
+  if (typeof file.size === "number" && file.size > MAX_UPLOAD_IMAGE_BYTES) {
+    return {
+      valid: false,
+      error: "Image file is too large (max 10 MB). Please pick a smaller photo.",
+    };
+  }
+  if (typeof file.size === "number" && file.size < 100) {
+    return {
+      valid: false,
+      error: "The selected image file appears empty or corrupted.",
+    };
+  }
+  return { valid: true };
+}
+
 /**
  * Masks the first 8 digits of a 12-digit Aadhaar number -> XXXX-XXXX-1234.
  * Raw 12-digit Aadhaar numbers are never stored or displayed.
@@ -62,8 +113,10 @@ export function buildGmailComposeUrl(to: string, subject: string, body: string):
 
 /**
  * Normalizes a UPI ID or 10-digit mobile number into a valid UPI VPA string.
+ * Returns empty string if no valid farmer UPI handle/phone is provided so callers
+ * NEVER silently route buyer funds to a hardcoded placeholder address.
  */
-export function normalizeUpiAddress(raw: string, fallback = "8099008099@upi"): string {
+export function normalizeUpiAddress(raw: string, fallback = ""): string {
   const cleaned = (raw || "").trim().replace(/\s+/g, "");
   if (/^[a-zA-Z0-9._\-]{2,64}@[a-zA-Z0-9.\-]{2,32}$/.test(cleaned)) {
     return cleaned;
@@ -88,6 +141,7 @@ export function buildUpiPaymentUrl(
   note: string
 ): string {
   const safePa = normalizeUpiAddress(pa);
+  if (!safePa) return "";
   const safeAmount = Math.max(0.01, Number(amount) || 0).toFixed(2);
   const params = new URLSearchParams({
     pa: safePa,

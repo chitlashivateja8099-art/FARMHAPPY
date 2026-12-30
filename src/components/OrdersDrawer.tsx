@@ -58,9 +58,13 @@ export function OrdersDrawer({ open, orders, onClose }: OrdersDrawerProps) {
                     />
                   </div>
                   <div className="min-w-0">
-                    <p className="text-[11px] font-semibold text-[#0284C7] inline-flex items-center gap-1">
+                    <p className="text-[11px] font-semibold text-[#0284C7] inline-flex items-center gap-1 capitalize">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Paid</span> · #{order.orderId.slice(-5).toUpperCase()}
+                      <span>
+                        {order.status} ·{" "}
+                        {order.paymentStatus === "paid" ? "Paid" : "Payment pending"}
+                      </span>{" "}
+                      · #{order.orderId.slice(-5).toUpperCase()}
                     </p>
                     <h3 className="font-display text-base font-semibold text-[#17261A] truncate">
                       {order.cropName}

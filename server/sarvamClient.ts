@@ -3,7 +3,6 @@ import { loadRootEnv, ROOT_DIR, ROOT_ENV_LOCAL_PATH, ROOT_ENV_PATH } from "./loa
 
 export const SARVAM_MODELS = {
   chat: "sarvam-105b",
-  chatConversations: "sarvam-105b-conversations",
   stt: "saaras:v4",
   tts: "bulbul:v4-flash",
   translate: "mayura:v1",
@@ -258,10 +257,16 @@ export async function sarvamSpeechToText(options: {
   };
 }
 
-function defaultSpeakerForLanguage(lang: string): string {
-  if (lang === "hi-IN") return "ishita_enhi_companion";
-  if (lang === "te-IN") return "ishita_enhi_companion";
-  return "simran_en_customer";
+function defaultSpeakerForLanguage(lang: string): string | undefined {
+  if (lang === "hi-IN") {
+    return (process.env.SARVAM_TTS_SPEAKER_HI || "ishita_enhi_companion").trim() || undefined;
+  }
+  if (lang === "te-IN") {
+    // Allow configuring a dedicated Telugu bulbul:v4-flash persona voice via SARVAM_TTS_SPEAKER_TE.
+    // Leave unset by default so Sarvam uses its native Telugu default rather than a Hindi-accent persona.
+    return (process.env.SARVAM_TTS_SPEAKER_TE || "").trim() || undefined;
+  }
+  return (process.env.SARVAM_TTS_SPEAKER_EN || "simran_en_customer").trim() || undefined;
 }
 
 /**
@@ -281,20 +286,24 @@ export async function sarvamTextToSpeech(options: {
   const languageCode = options.languageCode || "en-IN";
   const speaker = options.speaker || defaultSpeakerForLanguage(languageCode);
 
+  const payload: Record<string, unknown> = {
+    text: cleanText,
+    language_code: languageCode,
+    model: SARVAM_MODELS.tts,
+    pace: options.pace ?? 1.0,
+    speech_sample_rate: 24000,
+  };
+  if (speaker) {
+    payload.speaker = speaker;
+  }
+
   const resp = await fetch(`${SARVAM_API_BASE}/text-to-speech`, {
     method: "POST",
     headers: {
       "api-subscription-key": apiKey,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({
-      text: cleanText,
-      language_code: languageCode,
-      model: SARVAM_MODELS.tts,
-      speaker,
-      pace: options.pace ?? 1.0,
-      speech_sample_rate: 24000,
-    }),
+    body: JSON.stringify(payload),
   });
 
   const rawText = await resp.text();
@@ -324,7 +333,7 @@ export async function sarvamTextToSpeech(options: {
     audioBase64,
     contentType: "audio/wav",
     model: SARVAM_MODELS.tts,
-    speaker,
+    speaker: speaker || "default",
   };
 }
 

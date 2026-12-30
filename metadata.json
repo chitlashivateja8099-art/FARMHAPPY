@@ -1,8 +1,9 @@
 {
-  "name": "FreshMandi",
-  "description": "Direct farmer-to-customer marketplace with vision AI photo clarity checks, freshness grading, edibility verification, fair INR pricing, live farmer chat, and instant reservation.",
+  "name": "HappyFarm",
+  "description": "Direct farmer-to-customer marketplace with AI photo quality grading, Email OTP verification, Supabase real-time sync, fair INR pricing, Sarvam AI multilingual voice assistant, and AgroTwin 3D digital twin.",
   "requestFramePermissions": [
-    "camera"
+    "camera",
+    "microphone"
   ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

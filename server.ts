@@ -9,10 +9,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 import {
+  checkRateLimit,
+  getClientIp,
+  requireAdminUser,
+  requireAuthenticatedUser,
+  resolveAuthUser,
+  type AuthenticatedRequest,
+} from "./server/authMiddleware.ts";
+import {
   isEmailProviderConfigured,
   queueAndSendEmailNotification,
   retryFailedNotifications,
 } from "./server/emailService.ts";
+import {
+  createCaptureSession,
+  getCaptureSession,
+  isValidSessionId,
+  saveCapturedPhoto,
+  validateCaptureImageDataUrl,
+  verifyCaptureToken,
+} from "./server/qrSessions.ts";
 import {
   generateGeminiJson,
   getGeminiEnvDiagnostics,
@@ -43,26 +59,7 @@ import {
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
-
-const mobileCaptureSessions = new Map<
-  string,
-  {
-    sessionId: string;
-    farmerName: string;
-    farmerEmail: string;
-    status: "waiting" | "captured";
-    imageDataUrl?: string;
-    capturedAt?: string;
-    createdAt: number;
-  }
->();
-
-function cleanOldSessions() {
-  const cutoff = Date.now() - 1000 * 60 * 60;
-  for (const [id, s] of mobileCaptureSessions.entries()) {
-    if (s.createdAt < cutoff) mobileCaptureSessions.delete(id);
-  }
-}
+const isVercel = Boolean(process.env.VERCEL);
 
 const BLUR_WARNING_MESSAGE =
   "Image is completely blank, pitch black, or unidentifiable. Please take a photo showing your produce and try again.";
@@ -183,12 +180,11 @@ app.get("/api/system/verify", async (_req, res) => {
       : "Optional: Add GEMINI_API_KEY in root .env for live crop photo grading.",
   };
 
-  // 4. Email (Resend) Status
+  // 4. Email (Resend) Status (do not expose private admin address publicly)
   const emailResult = {
     configured: isEmailProviderConfigured(),
-    recipient: (process.env.ADMIN_NOTIFICATION_EMAIL || process.env.CEO_EMAIL || "chitlashivateja8099@gmail.com").trim(),
     note: isEmailProviderConfigured()
-      ? "RESEND_API_KEY detected. Use POST /api/events/test-email to verify inbox delivery."
+      ? "RESEND_API_KEY detected. Admin can use POST /api/events/test-email to verify inbox delivery."
       : "Add RESEND_API_KEY to root .env to enable automated email alerts.",
   };
 
@@ -207,6 +203,11 @@ app.get("/api/system/verify", async (_req, res) => {
 
 // ---- Sarvam AI: Multilingual Farmer & Buyer Assistant (sarvam-105b) ----
 app.post("/api/ai/chat", async (req, res) => {
+  const limit = checkRateLimit(`ai-chat:${getClientIp(req)}`, 20, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: `Rate limit reached. Please retry in ${limit.retryAfterSec}s.`, code: "RATE_LIMIT" });
+  }
   try {
     const { role, language, messages, context } = req.body ?? {};
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -253,6 +254,11 @@ app.post("/api/ai/chat", async (req, res) => {
 
 // ---- Sarvam AI: Speech-to-Text (saaras:v4) ----
 app.post("/api/ai/stt", async (req, res) => {
+  const limit = checkRateLimit(`ai-stt:${getClientIp(req)}`, 15, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: `Rate limit reached. Please retry in ${limit.retryAfterSec}s.`, code: "RATE_LIMIT" });
+  }
   try {
     const { audioBase64, mimeType, languageCode, mode } = req.body ?? {};
     const result = await sarvamSpeechToText({
@@ -273,6 +279,11 @@ app.post("/api/ai/stt", async (req, res) => {
 
 // ---- Sarvam AI: Text-to-Speech (bulbul:v4-flash) ----
 app.post("/api/ai/tts", async (req, res) => {
+  const limit = checkRateLimit(`ai-tts:${getClientIp(req)}`, 20, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: `Rate limit reached. Please retry in ${limit.retryAfterSec}s.`, code: "RATE_LIMIT" });
+  }
   try {
     const { text, languageCode, speaker, pace } = req.body ?? {};
     const result = await sarvamTextToSpeech({
@@ -293,6 +304,11 @@ app.post("/api/ai/tts", async (req, res) => {
 
 // ---- Sarvam AI: Translation (mayura:v1) ----
 app.post("/api/ai/translate", async (req, res) => {
+  const limit = checkRateLimit(`ai-translate:${getClientIp(req)}`, 30, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: `Rate limit reached. Please retry in ${limit.retryAfterSec}s.`, code: "RATE_LIMIT" });
+  }
   try {
     const { text, sourceLanguageCode, targetLanguageCode, mode } = req.body ?? {};
     const result = await sarvamTranslate({
@@ -311,7 +327,9 @@ app.post("/api/ai/translate", async (req, res) => {
   }
 });
 
-app.post("/api/events/test-email", async (_req, res) => {
+app.post("/api/events/test-email", async (req: AuthenticatedRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
   const result = await queueAndSendEmailNotification({
     eventKey: `test_email:${Date.now()}`,
     eventType: "system_test_email",
@@ -326,7 +344,12 @@ app.post("/api/events/test-email", async (_req, res) => {
 });
 
 // ---- AI Produce Evaluation (All Crops: Cotton, Grains, Pulses, Fruits, Vegetables, Spices, Leafy Greens) ----
-app.post("/api/evaluate-produce", async (req, res) => {
+app.post("/api/evaluate-produce", async (req: AuthenticatedRequest, res) => {
+  const limit = checkRateLimit(`eval-produce:${getClientIp(req)}`, 12, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: `Too many image grading requests. Retry in ${limit.retryAfterSec}s.`, code: "RATE_LIMIT" });
+  }
   try {
     if (!isGeminiConfigured()) {
       return res.status(503).json({
@@ -576,7 +599,12 @@ Return ONLY a valid JSON object with exact keys:
 });
 
 // ---- AgroTwin Digital Twin Farm Land Analysis ----
-app.post("/api/analyze-farm", async (req, res) => {
+app.post("/api/analyze-farm", async (req: AuthenticatedRequest, res) => {
+  const limit = checkRateLimit(`analyze-farm:${getClientIp(req)}`, 10, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: `Too many farm analysis requests. Retry in ${limit.retryAfterSec}s.`, code: "RATE_LIMIT" });
+  }
   try {
     if (!isGeminiConfigured()) {
       return res.status(503).json({
@@ -630,7 +658,14 @@ Return a single JSON object with EXACT keys:
 });
 
 // ---- Automated Server-Side Event Email Notification ----
-app.post("/api/events/notify", async (req, res) => {
+app.post("/api/events/notify", async (req: AuthenticatedRequest, res) => {
+  const user = await requireAuthenticatedUser(req, res);
+  if (!user) return;
+  const limit = checkRateLimit(`notify:${user.id}`, 15, 60_000);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSec));
+    return res.status(429).json({ error: "Notification rate limit reached." });
+  }
   try {
     const { eventKey, eventType, title, description, details, transaction } = req.body ?? {};
     if (!eventType || !title || !description) {
@@ -651,120 +686,251 @@ app.post("/api/events/notify", async (req, res) => {
   }
 });
 
-app.post("/api/notifications/retry", async (_req, res) => {
+app.post("/api/notifications/retry", async (req: AuthenticatedRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
   const result = await retryFailedNotifications(3);
   return res.json(result);
 });
 
-// ---- Server-Validated Order Creation (Internal 95% Farmer / 5% Platform Calculation) ----
-app.post("/api/orders", async (req, res) => {
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// ---- Server-Validated Order Creation (Authoritative Price, Atomic Stock Decrement, 95%/5% Split) ----
+app.post("/api/orders", async (req: AuthenticatedRequest, res) => {
+  const buyer = await requireAuthenticatedUser(req, res);
+  if (!buyer) return;
+
   try {
     const b = req.body ?? {};
-    const orderId = typeof b.orderId === "string" && b.orderId.trim()
-      ? b.orderId.trim()
-      : `ord-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
-    const totalAmount = Math.max(0, Math.round((Number(b.totalPrice) || 0) * 100) / 100);
-    const platformCommissionAmount = Math.round(totalAmount * 0.05 * 100) / 100;
-    const farmerPayoutAmount = Math.round((totalAmount - platformCommissionAmount) * 100) / 100;
+    const productId = typeof b.listingId === "string" ? b.listingId.trim() : "";
+    if (!UUID_PATTERN.test(productId)) {
+      return res.status(400).json({ error: "Valid marketplace product ID (UUID) is required." });
+    }
+
+    const quantityKg = Number(b.quantityKg);
+    if (!Number.isFinite(quantityKg) || quantityKg <= 0 || quantityKg > 100_000) {
+      return res.status(400).json({ error: "Quantity must be a positive number in kg." });
+    }
+
+    const fulfillment = b.fulfillment === "delivery" ? "delivery" : "pickup";
+    const deliveryFee = fulfillment === "delivery" ? 30 : 0;
+    const rawIdemKey = typeof b.idempotencyKey === "string" ? b.idempotencyKey.trim().slice(0, 100) : "";
+    const idempotencyKey = rawIdemKey || null;
 
     const supabase = getSupabaseAdmin();
-    let dbSaved = false;
-    let dbWarning: string | undefined;
-    const isUuidId = (v: unknown) =>
-      typeof v === "string" &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v.trim());
-
-    if (supabase) {
-      const { error: orderErr } = await supabase.from("orders").upsert({
-        order_id: orderId,
-        product_id: isUuidId(b.listingId) ? String(b.listingId).trim() : null,
-        crop_name: b.cropName,
-        image_url: b.imageUrl || null,
-        buyer_name: b.buyerName || "HappyFarm Buyer",
-        buyer_email: b.buyerEmail || "",
-        buyer_phone: b.buyerPhone || null,
-        farmer_id: b.farmerId || null,
-        farmer_name: b.farmerName || "",
-        farmer_phone: b.farmerPhone || "",
-        location: b.location || "",
-        quantity_kg: Number(b.quantityKg) || 1,
-        price_per_kg: Number(b.pricePerKg) || totalAmount,
-        total_price: totalAmount,
-        farmer_payout_amount: farmerPayoutAmount,
-        platform_commission_amount: platformCommissionAmount,
-        settlement_status: "pending_manual_settlement",
-        payment_status: b.paymentStatus || "paid",
-        payment_ref: b.paymentRef || null,
-        fulfillment: b.fulfillment === "delivery" ? "delivery" : "pickup",
-        note: b.note || "",
-        feedback_call_opt_in: b.feedbackCallOptIn !== false,
-        preferred_language: b.preferredLanguage || "en-IN",
-        status: "confirmed",
+    if (!supabase) {
+      return res.status(503).json({
+        error: "Supabase server credentials are not configured.",
       });
+    }
 
-      if (orderErr) {
-        dbWarning = `${orderErr.code || "DB_ERR"}: ${orderErr.message}`;
-        console.warn("[POST /api/orders] orders upsert warning:", dbWarning);
-      } else {
-        dbSaved = true;
-        const { error: txErr } = await supabase.from("transaction_logs").insert({
-          order_id: orderId,
-          event_type: b.paymentStatus === "failed" ? "payment_failed" : "order_payment_recorded",
-          total_amount: totalAmount,
-          farmer_payout_amount: farmerPayoutAmount,
-          platform_commission_amount: platformCommissionAmount,
-          payment_status: b.paymentStatus || "paid",
-          payment_ref: b.paymentRef || null,
-          settlement_provider: "manual_pending_integration",
-          metadata: {
-            note: "Automated bank split pending Razorpay Route or Cashfree Easy Split integration.",
-          },
+    // Duplicate-order protection using idempotency key
+    if (idempotencyKey) {
+      const { data: existingOrder } = await supabase
+        .from("orders")
+        .select("*")
+        .eq("idempotency_key", idempotencyKey)
+        .eq("buyer_uid", buyer.id)
+        .maybeSingle();
+      if (existingOrder) {
+        return res.json({
+          ok: true,
+          duplicatePrevented: true,
+          orderId: existingOrder.order_id,
+          totalAmount: Number(existingOrder.total_price),
+          farmerPayoutAmount: Number(existingOrder.farmer_payout_amount),
+          platformCommissionAmount: Number(existingOrder.platform_commission_amount),
+          paymentStatus: existingOrder.payment_status,
+          settlementStatus: existingOrder.settlement_status,
+          dbSaved: true,
         });
-        if (txErr) {
-          console.warn("[POST /api/orders] transaction_logs warning:", txErr.message);
-        }
       }
     }
 
+    // Fetch authoritative product row from `public.products`
+    const { data: product, error: prodErr } = await supabase
+      .from("products")
+      .select("id, title, name, price, quantity, status, location, image_url, seller_id")
+      .eq("id", productId)
+      .maybeSingle();
+
+    if (prodErr || !product) {
+      return res.status(404).json({ error: "Product listing not found in marketplace." });
+    }
+    if (product.status !== "active") {
+      return res.status(409).json({ error: "This product is no longer available for purchase." });
+    }
+
+    const availableQty = Number(product.quantity) || 0;
+    if (quantityKg > availableQty) {
+      return res.status(409).json({
+        error: `Only ${availableQty} kg is currently available for this listing.`,
+      });
+    }
+
+    if (product.seller_id && product.seller_id === buyer.id) {
+      return res.status(400).json({ error: "Farmers cannot place orders on their own listing." });
+    }
+
+    const unitPrice = Math.max(0, Number(product.price) || 0);
+    if (unitPrice <= 0) {
+      return res.status(400).json({ error: "Product price is invalid." });
+    }
+
+    // Authoritative server-side pricing & 95% Farmer / 5% Platform split
+    const subtotal = Math.round(quantityKg * unitPrice * 100) / 100;
+    const totalAmount = Math.round((subtotal + deliveryFee) * 100) / 100;
+    const platformCommissionAmount = Math.round(totalAmount * 0.05 * 100) / 100;
+    const farmerPayoutAmount = Math.round((totalAmount - platformCommissionAmount) * 100) / 100;
+
+    // Atomic conditional stock decrement so concurrent orders cannot oversell
+    const nextQty = Math.max(0, Math.round((availableQty - quantityKg) * 100) / 100);
+    const nextStatus = nextQty === 0 ? "sold_out" : "active";
+    const { data: decremented, error: stockErr } = await supabase
+      .from("products")
+      .update({ quantity: nextQty, status: nextStatus })
+      .eq("id", product.id)
+      .eq("status", "active")
+      .gte("quantity", quantityKg)
+      .select("id, quantity, status")
+      .maybeSingle();
+
+    if (stockErr || !decremented) {
+      return res.status(409).json({
+        error: "Stock changed while placing your order. Please refresh and try again.",
+      });
+    }
+
+    const orderId =
+      typeof b.orderId === "string" && /^ord-[a-zA-Z0-9_-]{6,64}$/.test(b.orderId.trim())
+        ? b.orderId.trim()
+        : `ord-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+
+    const paymentRef = typeof b.paymentRef === "string" ? b.paymentRef.trim().slice(0, 80) : "";
+    // Without automated payment gateway verification, never mark manual UPI orders blindly as 'paid'.
+    const paymentStatus: "pending" = "pending";
+    const cropName = String(product.title || product.name || b.cropName || "Fresh Produce");
+    const farmerUid = product.seller_id || null;
+    const farmerName = String(b.farmerName || "Verified Farmer").slice(0, 120);
+    const farmerPhone = String(b.farmerPhone || "").slice(0, 20);
+    const buyerName = String(b.buyerName || buyer.user_metadata?.full_name || "HappyFarm Buyer").slice(0, 120);
+    const buyerEmail = String(buyer.email || b.buyerEmail || "").slice(0, 180);
+    const buyerPhone = String(b.buyerPhone || buyer.user_metadata?.phone_number || "").slice(0, 20) || null;
+
+    const orderInsertPayload: Record<string, unknown> = {
+      order_id: orderId,
+      product_id: product.id,
+      crop_name: cropName,
+      image_url: product.image_url || b.imageUrl || null,
+      buyer_uid: buyer.id,
+      buyer_name: buyerName,
+      buyer_email: buyerEmail,
+      buyer_phone: buyerPhone,
+      farmer_uid: farmerUid,
+      farmer_id: farmerUid || b.farmerId || null,
+      farmer_name: farmerName,
+      farmer_phone: farmerPhone,
+      location: String(product.location || b.location || "India"),
+      quantity_kg: quantityKg,
+      price_per_kg: unitPrice,
+      total_price: totalAmount,
+      farmer_payout_amount: farmerPayoutAmount,
+      platform_commission_amount: platformCommissionAmount,
+      settlement_status: "pending_manual_settlement",
+      payment_status: paymentStatus,
+      payment_ref: paymentRef || null,
+      fulfillment,
+      note: String(b.note || "").slice(0, 500),
+      feedback_call_opt_in: b.feedbackCallOptIn !== false,
+      preferred_language:
+        b.preferredLanguage === "hi-IN" || b.preferredLanguage === "te-IN"
+          ? b.preferredLanguage
+          : "en-IN",
+      status: "confirmed",
+    };
+    if (idempotencyKey) {
+      orderInsertPayload.idempotency_key = idempotencyKey;
+    }
+
+    let orderErr: { code?: string; message: string } | null = null;
+    const insertAttempt = await supabase.from("orders").insert(orderInsertPayload);
+    orderErr = insertAttempt.error;
+
+    // Gracefully retry without idempotency_key if migration 004 hasn't been applied yet
+    if (orderErr && /idempotency_key/i.test(orderErr.message)) {
+      delete orderInsertPayload.idempotency_key;
+      const retryAttempt = await supabase.from("orders").insert(orderInsertPayload);
+      orderErr = retryAttempt.error;
+    }
+
+    if (orderErr) {
+      // Roll back stock decrement if order insert failed
+      await supabase
+        .from("products")
+        .update({ quantity: availableQty, status: "active" })
+        .eq("id", product.id);
+      console.warn("[POST /api/orders] orders insert error:", orderErr.message);
+      return res.status(500).json({
+        error: `Could not record order in database: ${orderErr.message}`,
+      });
+    }
+
+    const { error: txErr } = await supabase.from("transaction_logs").insert({
+      order_id: orderId,
+      event_type: "order_created_pending_payment_verification",
+      total_amount: totalAmount,
+      farmer_payout_amount: farmerPayoutAmount,
+      platform_commission_amount: platformCommissionAmount,
+      payment_status: paymentStatus,
+      payment_ref: paymentRef || null,
+      settlement_provider: "manual_pending_integration",
+      metadata: {
+        utr_submitted: Boolean(paymentRef),
+        delivery_fee: deliveryFee,
+        note: "Manual UPI payment pending farmer/admin verification. Automated split pending Razorpay Route or Cashfree Easy Split.",
+      },
+    });
+    if (txErr) {
+      console.warn("[POST /api/orders] transaction_logs warning:", txErr.message);
+    }
+
     const emailResult = await queueAndSendEmailNotification({
-      eventKey: `order:${orderId}:${b.paymentStatus || "paid"}`,
-      eventType: b.paymentStatus === "failed" ? "security_payment_failed" : "transaction_order_paid",
-      title:
-        b.paymentStatus === "failed"
-          ? `Payment Failed: Order ${orderId}`
-          : `New Transaction: ${b.quantityKg} kg ${b.cropName}`,
-      description:
-        b.paymentStatus === "failed"
-          ? `A payment attempt failed for order ${orderId} (${b.cropName}).`
-          : `${b.buyerName} placed an order with ${b.farmerName}. Internal 95%/5% split logged (settlement pending payment gateway split integration).`,
+      eventKey: `order:${orderId}:${paymentStatus}`,
+      eventType: "transaction_order_created",
+      title: `New Order: ${quantityKg} kg ${cropName}`,
+      description: `${buyerName} placed an order with ${farmerName}. Internal 95%/5% split logged (payment verification & settlement pending).`,
       details: {
         "Order ID": orderId,
-        "Product": b.cropName,
-        "Quantity": `${b.quantityKg} kg`,
-        "Buyer": `${b.buyerName} (${b.buyerEmail})`,
-        "Farmer": `${b.farmerName} (${b.farmerPhone})`,
-        "Fulfillment": b.fulfillment === "delivery" ? "Local Delivery" : "Farm Pickup",
-        "Feedback Call Opt-In": b.feedbackCallOptIn !== false ? "Yes" : "Opted Out",
+        Product: cropName,
+        Quantity: `${quantityKg} kg`,
+        Buyer: `${buyerName} (${buyerEmail})`,
+        Farmer: `${farmerName}${farmerPhone ? ` (${farmerPhone})` : ""}`,
+        Fulfillment: fulfillment === "delivery" ? "Local Delivery (+₹30)" : "Farm Pickup",
+        "Feedback Prompt": b.feedbackCallOptIn !== false ? "Enabled (In-App)" : "Opted Out",
       },
       transaction: {
         "Total Transaction Amount": `₹${totalAmount.toFixed(2)}`,
         "Farmer Payout (95%)": `₹${farmerPayoutAmount.toFixed(2)}`,
         "Platform Commission (5%)": `₹${platformCommissionAmount.toFixed(2)}`,
-        "Payment Status": b.paymentStatus || "paid",
-        "Reference ID": b.paymentRef || "Direct Checkout",
-        "Settlement Status": "Pending manual settlement (Route/Easy Split not yet integrated)",
+        "Payment Status": paymentStatus,
+        "Reference ID": paymentRef || "Not provided",
+        "Settlement Status": "Pending manual verification / settlement",
       },
     });
 
-    return res.json({
+    return res.status(201).json({
       ok: true,
       orderId,
+      unitPrice,
       totalAmount,
       farmerPayoutAmount,
       platformCommissionAmount,
+      paymentStatus,
       settlementStatus: "pending_manual_settlement",
-      dbSaved,
-      ...(dbWarning ? { dbWarning } : {}),
+      remainingQuantityKg: Number(decremented.quantity),
+      productStatus: decremented.status,
+      dbSaved: true,
       emailStatus: emailResult.status,
     });
   } catch (err: any) {
@@ -773,31 +939,52 @@ app.post("/api/orders", async (req, res) => {
   }
 });
 
-// ---- Mark Order Delivered → Ready for Free In-App AI Voice Feedback (No Paid Phone Calls) ----
-app.post("/api/orders/:orderId/deliver", async (req, res) => {
+// ---- Mark Order Delivered → Ready for Free In-App AI Voice Feedback (Farmer Only) ----
+app.post("/api/orders/:orderId/deliver", async (req: AuthenticatedRequest, res) => {
+  const user = await requireAuthenticatedUser(req, res);
+  if (!user) return;
+
   try {
     const orderId = req.params.orderId;
-    const { buyerName, farmerName, cropName } = req.body ?? {};
-
     const supabase = getSupabaseAdmin();
-    if (supabase) {
-      const { error } = await supabase
-        .from("orders")
-        .update({ status: "delivered", delivered_at: new Date().toISOString() })
-        .eq("order_id", orderId);
-      if (error) console.warn("[deliver] orders update warning:", error.message);
+    if (!supabase) {
+      return res.status(503).json({ error: "Supabase server credentials are not configured." });
+    }
+
+    const { data: order, error: fetchErr } = await supabase
+      .from("orders")
+      .select("order_id, buyer_name, farmer_name, farmer_uid, crop_name, status")
+      .eq("order_id", orderId)
+      .maybeSingle();
+
+    if (fetchErr || !order) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+    if (order.farmer_uid && order.farmer_uid !== user.id) {
+      return res.status(403).json({ error: "Only the selling farmer can mark this order delivered." });
+    }
+    if (order.status === "cancelled") {
+      return res.status(409).json({ error: "Cancelled orders cannot be marked delivered." });
+    }
+
+    const { error } = await supabase
+      .from("orders")
+      .update({ status: "delivered", delivered_at: new Date().toISOString() })
+      .eq("order_id", orderId);
+    if (error) {
+      return res.status(500).json({ error: `Could not update order status: ${error.message}` });
     }
 
     await queueAndSendEmailNotification({
       eventKey: `order_delivered:${orderId}`,
       eventType: "order_delivered",
-      title: `Order Delivered: ${cropName || orderId}`,
+      title: `Order Delivered: ${order.crop_name || orderId}`,
       description: `Order ${orderId} was marked delivered. Buyer can now start the free in-app AI Voice Feedback session.`,
       details: {
         "Order ID": orderId,
-        Product: cropName || "Produce",
-        Buyer: buyerName || "Buyer",
-        Farmer: farmerName || "Farmer",
+        Product: order.crop_name || "Produce",
+        Buyer: order.buyer_name || "Buyer",
+        Farmer: order.farmer_name || "Farmer",
         "Feedback Mode": "In-App AI Voice Feedback (Free Tier · No Telephone Call)",
       },
     });
@@ -814,33 +1001,76 @@ app.post("/api/orders/:orderId/deliver", async (req, res) => {
   }
 });
 
-// ---- Cancel Order & Notify ----
-app.post("/api/orders/:orderId/cancel", async (req, res) => {
+// ---- Cancel Order (Authorized Participant Only) & Restore Product Stock ----
+app.post("/api/orders/:orderId/cancel", async (req: AuthenticatedRequest, res) => {
+  const user = await requireAuthenticatedUser(req, res);
+  if (!user) return;
+
   try {
     const orderId = req.params.orderId;
-    const { buyerName, buyerEmail, farmerName, cropName, reason, totalPrice } = req.body ?? {};
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 300) : "";
     const supabase = getSupabaseAdmin();
-    if (supabase) {
-      const { error } = await supabase
-        .from("orders")
-        .update({ status: "cancelled" })
-        .eq("order_id", orderId);
-      if (error) console.warn("[cancel] orders update warning:", error.message);
+    if (!supabase) {
+      return res.status(503).json({ error: "Supabase server credentials are not configured." });
     }
+
+    const { data: order, error: fetchErr } = await supabase
+      .from("orders")
+      .select("order_id, product_id, quantity_kg, total_price, buyer_uid, buyer_name, buyer_email, farmer_uid, farmer_name, crop_name, status")
+      .eq("order_id", orderId)
+      .maybeSingle();
+
+    if (fetchErr || !order) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+    if (order.buyer_uid !== user.id && order.farmer_uid !== user.id) {
+      return res.status(403).json({ error: "You are not authorized to cancel this order." });
+    }
+    if (order.status === "delivered" || order.status === "completed") {
+      return res.status(409).json({ error: "Delivered or completed orders cannot be cancelled." });
+    }
+    if (order.status === "cancelled") {
+      return res.json({ ok: true, orderId, status: "cancelled", alreadyCancelled: true });
+    }
+
+    const { error } = await supabase
+      .from("orders")
+      .update({ status: "cancelled" })
+      .eq("order_id", orderId);
+    if (error) {
+      return res.status(500).json({ error: `Could not cancel order: ${error.message}` });
+    }
+
+    // Restore product stock if linked to a real product UUID
+    if (order.product_id && UUID_PATTERN.test(String(order.product_id))) {
+      const { data: prod } = await supabase
+        .from("products")
+        .select("id, quantity, status")
+        .eq("id", order.product_id)
+        .maybeSingle();
+      if (prod) {
+        const restoredQty = Math.round(((Number(prod.quantity) || 0) + (Number(order.quantity_kg) || 0)) * 100) / 100;
+        await supabase
+          .from("products")
+          .update({ quantity: restoredQty, status: prod.status === "sold_out" ? "active" : prod.status })
+          .eq("id", prod.id);
+      }
+    }
+
     const emailResult = await queueAndSendEmailNotification({
       eventKey: `order_cancelled:${orderId}`,
       eventType: "order_cancelled",
-      title: `Order Cancelled: ${cropName || orderId}`,
+      title: `Order Cancelled: ${order.crop_name || orderId}`,
       description: `Order ${orderId} was cancelled${reason ? `: ${reason}` : "."}`,
       details: {
         "Order ID": orderId,
-        Product: cropName || "Produce",
-        Buyer: `${buyerName || "Buyer"}${buyerEmail ? ` (${buyerEmail})` : ""}`,
-        Farmer: farmerName || "Farmer",
-        Reason: reason || "Cancelled by user",
+        Product: order.crop_name || "Produce",
+        Buyer: `${order.buyer_name || "Buyer"}${order.buyer_email ? ` (${order.buyer_email})` : ""}`,
+        Farmer: order.farmer_name || "Farmer",
+        Reason: reason || "Cancelled by participant",
       },
-      transaction: totalPrice
-        ? { "Order Amount": `₹${Number(totalPrice).toFixed(2)}`, Status: "cancelled" }
+      transaction: order.total_price
+        ? { "Order Amount": `₹${Number(order.total_price).toFixed(2)}`, Status: "cancelled" }
         : undefined,
     });
     return res.json({ ok: true, orderId, status: "cancelled", emailStatus: emailResult.status });
@@ -858,20 +1088,44 @@ app.get("/api/feedback/questions", (req, res) => {
   return res.json({ language: lang, questions: IN_APP_FEEDBACK_QUESTIONS[lang] });
 });
 
-app.post("/api/feedback/voice-session", async (req, res) => {
+app.post("/api/feedback/voice-session", async (req: AuthenticatedRequest, res) => {
+  const user = await requireAuthenticatedUser(req, res);
+  if (!user) return;
+
   try {
     const b = req.body ?? {};
     if (!b.orderId || !Array.isArray(b.transcript) || b.transcript.length === 0) {
       return res.status(400).json({ error: "orderId and transcript array are required." });
     }
+
+    const supabase = getSupabaseAdmin();
+    let orderBuyerUid = user.id;
+    let orderFarmerUid: string | null = b.farmerUid || null;
+    let orderFarmerId: string | null = b.farmerId || null;
+    if (supabase) {
+      const { data: order } = await supabase
+        .from("orders")
+        .select("order_id, buyer_uid, farmer_uid, farmer_id")
+        .eq("order_id", String(b.orderId))
+        .maybeSingle();
+      if (order) {
+        if (order.buyer_uid && order.buyer_uid !== user.id) {
+          return res.status(403).json({ error: "Only the buyer of this order can submit voice feedback." });
+        }
+        orderBuyerUid = order.buyer_uid || user.id;
+        orderFarmerUid = order.farmer_uid || orderFarmerUid;
+        orderFarmerId = order.farmer_id || orderFarmerId;
+      }
+    }
+
     const lang: SupportedFeedbackLanguage =
       b.language === "hi-IN" ? "hi-IN" : b.language === "te-IN" ? "te-IN" : "en-IN";
     const result = await saveInAppVoiceFeedbackSession({
       orderId: String(b.orderId),
-      buyerUid: b.buyerUid || null,
+      buyerUid: orderBuyerUid,
       buyerName: String(b.buyerName || "HappyFarm Buyer").slice(0, 80),
-      farmerId: b.farmerId || null,
-      farmerUid: b.farmerUid || null,
+      farmerId: orderFarmerId,
+      farmerUid: orderFarmerUid,
       farmerName: String(b.farmerName || "HappyFarm Farmer").slice(0, 80),
       cropName: String(b.cropName || "Agricultural Produce").slice(0, 80),
       language: lang,
@@ -888,62 +1142,136 @@ app.post("/api/feedback/voice-session", async (req, res) => {
   }
 });
 
-// ---- Mobile Phone Camera Capture Relay (?mode=mobile-capture&sessionId=...) ----
-app.post("/api/capture-sessions", (req, res) => {
-  cleanOldSessions();
-  const rawId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
-  const sessionId = rawId && /^[a-zA-Z0-9_\-]{6,64}$/.test(rawId)
-    ? rawId
-    : `cap-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-  const farmerName = typeof req.body?.farmerName === "string" ? req.body.farmerName.trim().slice(0, 80) : "Farmer";
-  const farmerEmail = typeof req.body?.farmerEmail === "string" ? req.body.farmerEmail.trim().slice(0, 120) : "";
+// ---- Signed, Expiring, Single-Use Mobile Phone Camera Capture Relay ----
+app.post("/api/capture-sessions", async (req: AuthenticatedRequest, res) => {
+  const user = await requireAuthenticatedUser(req, res);
+  if (!user) return;
 
-  const session = {
-    sessionId,
-    farmerName,
-    farmerEmail,
-    status: "waiting" as const,
-    createdAt: Date.now(),
-  };
-  mobileCaptureSessions.set(sessionId, session);
-  return res.json(session);
+  try {
+    const farmerName =
+      typeof req.body?.farmerName === "string" && req.body.farmerName.trim()
+        ? req.body.farmerName.trim().slice(0, 80)
+        : String(user.user_metadata?.full_name || "Farmer").slice(0, 80);
+
+    const { session, token, persistedInDb } = await createCaptureSession({
+      farmerUid: user.id,
+      farmerName,
+    });
+
+    return res.status(201).json({
+      sessionId: session.sessionId,
+      token,
+      farmerName: session.farmerName,
+      status: session.status,
+      expiresAt: new Date(session.expiresAt).toISOString(),
+      persistedInDb,
+    });
+  } catch (err: any) {
+    console.error("[POST /api/capture-sessions] Error:", err?.message || err);
+    return res.status(500).json({ error: "Could not create QR capture session." });
+  }
 });
 
-app.get("/api/capture-sessions/:sessionId", (req, res) => {
-  cleanOldSessions();
+app.get("/api/capture-sessions/:sessionId", async (req, res) => {
   const sessionId = req.params.sessionId;
-  if (!/^[a-zA-Z0-9_\-]{6,64}$/.test(sessionId)) {
-    return res.status(400).json({ error: "Invalid session ID." });
+  if (!isValidSessionId(sessionId)) {
+    return res.status(400).json({ error: "Invalid QR capture session ID." });
   }
-  const session = mobileCaptureSessions.get(sessionId);
+
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const tokenCheck = verifyCaptureToken(token, sessionId);
+  const authUser = !tokenCheck.ok ? await resolveAuthUser(req) : null;
+
+  const session = await getCaptureSession(sessionId);
   if (!session) {
-    return res.status(404).json({ error: "Capture session not found or expired." });
+    if (!tokenCheck.ok && tokenCheck.code === "EXPIRED_TOKEN") {
+      return res.status(410).json({ error: tokenCheck.error, code: tokenCheck.code });
+    }
+    return res.status(404).json({ error: "QR capture session not found or expired.", code: "SESSION_NOT_FOUND" });
   }
-  return res.json(session);
+
+  const isOwner = Boolean(authUser && authUser.id === session.farmerUid);
+  if (!isOwner) {
+    if (!tokenCheck.ok) {
+      const httpStatus = tokenCheck.code === "EXPIRED_TOKEN" ? 410 : 403;
+      return res.status(httpStatus).json({ error: tokenCheck.error, code: tokenCheck.code });
+    }
+    if (tokenCheck.nonce !== session.nonce) {
+      return res.status(403).json({ error: "QR token does not match this capture session.", code: "NONCE_MISMATCH" });
+    }
+  }
+
+  if (Date.now() > session.expiresAt) {
+    return res.status(410).json({ error: "This QR code has expired. Generate a new QR code on your desktop.", code: "EXPIRED_TOKEN" });
+  }
+
+  // Never expose farmerEmail, phone, or Aadhaar PII on capture session lookups.
+  return res.json({
+    sessionId: session.sessionId,
+    farmerName: session.farmerName,
+    status: session.status,
+    expiresAt: new Date(session.expiresAt).toISOString(),
+    capturedAt: session.capturedAt,
+    ...(isOwner || session.status === "captured" ? { imageDataUrl: session.imageDataUrl } : {}),
+  });
 });
 
-app.post("/api/capture-sessions/:sessionId/upload", (req, res) => {
-  cleanOldSessions();
+app.post("/api/capture-sessions/:sessionId/upload", async (req, res) => {
   const sessionId = req.params.sessionId;
-  if (!/^[a-zA-Z0-9_\-]{6,64}$/.test(sessionId)) {
-    return res.status(400).json({ error: "Invalid session ID." });
+  if (!isValidSessionId(sessionId)) {
+    return res.status(400).json({ error: "Invalid QR capture session ID." });
   }
-  const imageDataUrl = typeof req.body?.imageDataUrl === "string" ? req.body.imageDataUrl : "";
-  if (!imageDataUrl.startsWith("data:image/")) {
-    return res.status(400).json({ error: "Valid image data URL required." });
+
+  const token =
+    typeof req.body?.token === "string"
+      ? req.body.token
+      : typeof req.query.token === "string"
+        ? req.query.token
+        : "";
+  const tokenCheck = verifyCaptureToken(token, sessionId);
+  if (!tokenCheck.ok) {
+    const httpStatus = tokenCheck.code === "EXPIRED_TOKEN" ? 410 : 403;
+    return res.status(httpStatus).json({ error: tokenCheck.error, code: tokenCheck.code });
   }
-  const existing = mobileCaptureSessions.get(sessionId);
-  const updated = {
-    sessionId,
-    farmerName: existing?.farmerName || "Farmer",
-    farmerEmail: existing?.farmerEmail || "",
-    status: "captured" as const,
-    imageDataUrl,
-    capturedAt: new Date().toISOString(),
-    createdAt: existing?.createdAt || Date.now(),
-  };
-  mobileCaptureSessions.set(sessionId, updated);
-  return res.json({ ok: true, sessionId, status: updated.status, capturedAt: updated.capturedAt });
+
+  const existing = await getCaptureSession(sessionId);
+  if (!existing) {
+    return res.status(404).json({
+      error: "QR capture session not found or expired. Please generate a new QR code on your desktop.",
+      code: "SESSION_NOT_FOUND",
+    });
+  }
+  if (tokenCheck.nonce !== existing.nonce) {
+    return res.status(403).json({
+      error: "Invalid or modified QR code token.",
+      code: "NONCE_MISMATCH",
+    });
+  }
+  if (Date.now() > existing.expiresAt) {
+    return res.status(410).json({
+      error: "This QR code has expired. Please generate a new QR code on your desktop.",
+      code: "EXPIRED_TOKEN",
+    });
+  }
+  if (existing.status === "captured" || existing.usedAt) {
+    return res.status(409).json({
+      error: "This QR code was already used to upload a photo. Generate a new QR code to capture another photo.",
+      code: "SESSION_ALREADY_USED",
+    });
+  }
+
+  const imgCheck = validateCaptureImageDataUrl(req.body?.imageDataUrl);
+  if (!imgCheck.ok) {
+    return res.status(400).json({ error: imgCheck.error, code: "INVALID_IMAGE" });
+  }
+
+  const updated = await saveCapturedPhoto(existing, req.body.imageDataUrl);
+  return res.json({
+    ok: true,
+    sessionId: updated.sessionId,
+    status: updated.status,
+    capturedAt: updated.capturedAt,
+  });
 });
 
 async function startServer() {
@@ -971,7 +1299,17 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error("Failed to start server:", err);
-  process.exit(1);
-});
+// Only bind a listening port when run directly (NOT when imported by Vercel serverless handler)
+const isDirectEntry =
+  !isVercel &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectEntry) {
+  startServer().catch((err) => {
+    console.error("Failed to start server:", err);
+    process.exit(1);
+  });
+}
+
+export default app;

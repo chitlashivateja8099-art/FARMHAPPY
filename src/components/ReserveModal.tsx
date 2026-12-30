@@ -12,7 +12,14 @@ import {
   X,
 } from "lucide-react";
 import type { BuyerProfile, OrderRecord, PreferredLanguage, ProduceListing } from "../types";
-import { buildUpiPaymentUrl, formatInr, normalizeUpiAddress } from "../utils/security";
+import {
+  buildUpiPaymentUrl,
+  formatInr,
+  isValidEmail,
+  isValidIndianPhone,
+  makeSafeId,
+  normalizeUpiAddress,
+} from "../utils/security";
 import { ProduceImage } from "./ProduceImage";
 
 interface ReserveModalProps {
@@ -31,6 +38,7 @@ interface ReserveModalProps {
     feedbackCallOptIn: boolean;
     preferredLanguage: PreferredLanguage;
     note: string;
+    idempotencyKey?: string;
   }) => Promise<OrderRecord>;
 }
 
@@ -52,6 +60,8 @@ export function ReserveModal({
   const [preferredLanguage, setPreferredLanguage] = useState<PreferredLanguage>("en-IN");
   const [note, setNote] = useState("");
   const [paymentUtr, setPaymentUtr] = useState("");
+  const [idempotencyKey, setIdempotencyKey] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
   const [qrUrl, setQrUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [confirmed, setConfirmed] = useState<OrderRecord | null>(null);
@@ -68,6 +78,8 @@ export function ReserveModal({
       setPreferredLanguage(currentBuyer?.preferredLanguage || "en-IN");
       setNote("");
       setPaymentUtr("");
+      setIdempotencyKey(makeSafeId("idem"));
+      setFormError(null);
       setConfirmed(null);
     }
   }, [listing, currentBuyer]);
@@ -77,16 +89,16 @@ export function ReserveModal({
   const totalPayable = subtotal + deliveryFee;
 
   const merchantUpi = useMemo(
-    () => (listing ? normalizeUpiAddress(listing.farmerPhone, "happyfarm@upi") : "happyfarm@upi"),
+    () => (listing ? normalizeUpiAddress(listing.farmerPhone) : ""),
     [listing]
   );
 
   const upiPayLink = useMemo(
     () =>
-      listing
+      listing && merchantUpi
         ? buildUpiPaymentUrl(
             merchantUpi,
-            "HappyFarm",
+            listing.farmerName || "HappyFarm",
             totalPayable,
             `HappyFarm ${listing.cropName} (${qty}kg)`
           )
@@ -95,7 +107,10 @@ export function ReserveModal({
   );
 
   useEffect(() => {
-    if (step !== "pay" || !upiPayLink) return;
+    if (step !== "pay" || !upiPayLink) {
+      setQrUrl("");
+      return;
+    }
     let active = true;
     QRCode.toDataURL(upiPayLink, {
       width: 200,
@@ -115,10 +130,29 @@ export function ReserveModal({
 
   const handleProceed = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+    if (!buyerName.trim() || buyerName.trim().length < 2) {
+      setFormError("Please enter your full name.");
+      return;
+    }
+    if (!isValidEmail(buyerEmail)) {
+      setFormError("Please enter a valid email address.");
+      return;
+    }
+    if (buyerPhone.trim() && !isValidIndianPhone(buyerPhone)) {
+      setFormError("Please enter a valid 10-digit Indian mobile number.");
+      return;
+    }
+    if (qty < 1 || qty > listing.quantityKg) {
+      setFormError(`Quantity must be between 1 and ${listing.quantityKg} kg.`);
+      return;
+    }
     setStep("pay");
   };
 
   const handleCompletePayment = async () => {
+    if (submitting) return;
+    setFormError(null);
     setSubmitting(true);
     try {
       const record = await onConfirmOrder({
@@ -127,15 +161,20 @@ export function ReserveModal({
         totalPrice: totalPayable,
         paymentUtr: paymentUtr.trim(),
         fulfillment,
-        buyerName: buyerName.trim() || "HappyFarm Buyer",
-        buyerEmail: buyerEmail.trim() || "buyer@example.com",
+        buyerName: buyerName.trim(),
+        buyerEmail: buyerEmail.trim(),
         buyerPhone: buyerPhone.trim(),
         feedbackCallOptIn,
         preferredLanguage,
         note: note.trim(),
+        idempotencyKey,
       });
       setConfirmed(record);
       setStep("confirmed");
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : "Could not place order. Please sign in and retry."
+      );
     } finally {
       setSubmitting(false);
     }
@@ -186,7 +225,10 @@ export function ReserveModal({
               <CheckCircle2 className="w-12 h-12 text-[#1B5E20] mx-auto" />
               <div>
                 <p className="text-xs font-medium text-[#1B5E20] tabular-nums">
-                  Order #{confirmed.orderId.slice(-6).toUpperCase()} · Paid
+                  Order #{confirmed.orderId.slice(-6).toUpperCase()} ·{" "}
+                  {confirmed.paymentStatus === "paid"
+                    ? "Paid"
+                    : "Pending Payment Verification"}
                 </p>
                 <h3 className="font-display text-2xl font-semibold text-[#17261A] mt-1">
                   {confirmed.quantityKg} kg {confirmed.cropName}
@@ -242,30 +284,44 @@ export function ReserveModal({
               </div>
 
               <div className="flex flex-col items-center gap-3 py-1">
-                {qrUrl ? (
-                  <img
-                    src={qrUrl}
-                    alt="UPI payment QR code"
-                    className="w-44 h-44 rounded-xl border border-[#E5E0D5] bg-white p-2"
-                  />
+                {upiPayLink && qrUrl ? (
+                  <>
+                    <img
+                      src={qrUrl}
+                      alt="UPI payment QR code"
+                      className="w-44 h-44 rounded-xl border border-[#E5E0D5] bg-white p-2"
+                    />
+                    <p className="text-xs text-[#506154]">
+                      Scan with any UPI app or tap below to pay {merchantUpi}
+                    </p>
+                  </>
                 ) : (
-                  <div className="w-44 h-44 rounded-xl border border-[#E5E0D5] bg-white flex items-center justify-center">
-                    <QrCode className="w-10 h-10 text-[#506154]/50" />
+                  <div className="w-full p-4 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 space-y-1">
+                    <p className="font-semibold">Farmer UPI handle not published yet</p>
+                    <p>
+                      Do not send money to an unknown handle. Place the order below and confirm
+                      direct payment with {listing.farmerName} via Chat or at pickup/delivery.
+                    </p>
                   </div>
                 )}
-                <p className="text-xs text-[#506154]">
-                  Scan with any UPI app or tap below to pay on mobile
-                </p>
               </div>
 
-              <a
-                href={upiPayLink}
-                className="w-full min-h-[44px] px-4 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 hover:bg-[#DCF0DE] text-[#1B5E20] text-sm font-semibold inline-flex items-center justify-center gap-2"
-              >
-                <Smartphone className="w-4 h-4" />
-                Open UPI App · {formatInr(totalPayable)}
-                <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-              </a>
+              {upiPayLink && (
+                <a
+                  href={upiPayLink}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-[#EBF5EC] border border-[#1B5E20]/25 hover:bg-[#DCF0DE] text-[#1B5E20] text-sm font-semibold inline-flex items-center justify-center gap-2"
+                >
+                  <Smartphone className="w-4 h-4" />
+                  Open UPI App · {formatInr(totalPayable)}
+                  <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+                </a>
+              )}
+
+              {formError && (
+                <div role="alert" className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/30 text-xs text-[#991B1B] text-left">
+                  {formError}
+                </div>
+              )}
 
               <div className="text-left">
                 <label htmlFor="payment-utr" className="block text-xs font-medium text-[#506154] mb-1">
@@ -285,12 +341,12 @@ export function ReserveModal({
                 type="button"
                 disabled={submitting}
                 onClick={handleCompletePayment}
-                className="w-full min-h-[48px] bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full min-h-[48px] bg-[#0F4C81] hover:bg-[#0A3A63] disabled:bg-slate-300 text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <ShieldCheck className="w-4 h-4 text-[#38BDF8]" />
                 {submitting
-                  ? "Confirming Order…"
-                  : `Confirm Payment · ${formatInr(totalPayable)}`}
+                  ? "Placing Order…"
+                  : `Place Order · ${formatInr(totalPayable)}`}
               </button>
             </div>
           ) : (
@@ -463,11 +519,17 @@ export function ReserveModal({
                 </div>
               </div>
 
+              {formError && (
+                <div role="alert" className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/30 text-xs text-[#991B1B]">
+                  {formError}
+                </div>
+              )}
+
               <button
                 type="submit"
                 className="w-full min-h-[48px] bg-[#0F4C81] hover:bg-[#0A3A63] text-white text-sm font-semibold rounded-xl cursor-pointer"
               >
-                Pay {formatInr(totalPayable)} Now
+                Continue to Payment ({formatInr(totalPayable)})
               </button>
             </form>
           )}

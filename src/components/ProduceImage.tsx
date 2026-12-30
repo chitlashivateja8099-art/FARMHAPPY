@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Sprout } from "lucide-react";
 
 interface ProduceImageProps {
@@ -10,6 +10,11 @@ interface ProduceImageProps {
 
 export function ProduceImage({ src, alt, className = "", fallbackLabel }: ProduceImageProps) {
   const [failed, setFailed] = useState(false);
+
+  // Reset error state whenever the image URL changes (e.g., after async upload or edit)
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (!src || failed) {
     return (

@@ -28,7 +28,9 @@ import { DEMO_BUYER_SEED, HERO_BANNER_IMAGE } from "../data/initialListings";
 import {
   buildBuyerProfileFromUser,
   isSupabaseConfigured,
+  requestPasswordReset,
   resendSignupEmailOtp,
+  resolveUserRole,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
   signUpWithEmailPassword,
@@ -45,7 +47,14 @@ import type {
   ProduceCategory,
   ProduceListing,
 } from "../types";
-import { formatInr, makeSafeId } from "../utils/security";
+import {
+  formatInr,
+  isValidEmail,
+  isValidIndianPhone,
+  makeSafeId,
+  normalizeDigits,
+  validatePasswordStrength,
+} from "../utils/security";
 import { FarmVisitTab } from "./FarmVisitTab";
 import { ProduceImage } from "./ProduceImage";
 import { ProductDetailsModal } from "./ProductDetailsModal";
@@ -75,6 +84,7 @@ interface CustomerModeProps {
   onOpenOrders: () => void;
   onBookFarmVisit: (visit: FarmVisitRequest) => Promise<void>;
   onSubmitFeedback: (feedback: FeedbackResponseRecord) => Promise<void>;
+  onCancelOrder: (order: OrderRecord, reason?: string) => Promise<void>;
   onSwitchToFarmer: () => void;
 }
 
@@ -119,6 +129,7 @@ export function CustomerMode({
   onOpenOrders,
   onBookFarmVisit,
   onSubmitFeedback,
+  onCancelOrder,
   onSwitchToFarmer,
 }: CustomerModeProps) {
   const [activeTab, setActiveTab] = useState<BuyerSubTab>("marketplace");
@@ -131,10 +142,12 @@ export function CustomerMode({
   const [fbScore, setFbScore] = useState(90);
   const [fbText, setFbText] = useState("");
 
-  const [buyerAuthMode, setBuyerAuthMode] = useState<"signup" | "signin">("signup");
+  const [buyerAuthMode, setBuyerAuthMode] = useState<"signup" | "signin" | "forgot">("signup");
   const [buyerName, setBuyerName] = useState("");
+  const [buyerPhone, setBuyerPhone] = useState("");
   const [buyerEmail, setBuyerEmail] = useState("");
   const [buyerPassword, setBuyerPassword] = useState("");
+  const [buyerConfirmPassword, setBuyerConfirmPassword] = useState("");
   const [buyerAuthLoading, setBuyerAuthLoading] = useState(false);
   const [buyerAuthError, setBuyerAuthError] = useState<string | null>(null);
   const [buyerAuthNotice, setBuyerAuthNotice] = useState<string | null>(null);
@@ -168,12 +181,8 @@ export function CustomerMode({
     setPendingBuyerEmail(null);
 
     const email = buyerEmail.trim().toLowerCase();
-    if (!email.includes("@")) {
+    if (!isValidEmail(email)) {
       setBuyerAuthError("Please enter a valid email address.");
-      return;
-    }
-    if (buyerPassword.length < 6) {
-      setBuyerAuthError("Password must be at least 6 characters.");
       return;
     }
 
@@ -182,27 +191,75 @@ export function CustomerMode({
       return;
     }
 
-    setBuyerAuthLoading(true);
-    try {
-      if (buyerAuthMode === "signin") {
+    if (buyerAuthMode === "forgot") {
+      setBuyerAuthLoading(true);
+      try {
+        await requestPasswordReset(email);
+        setBuyerAuthNotice(`Password reset link sent to ${email}. Check your inbox and Spam folder.`);
+      } catch (err) {
+        setBuyerAuthError(err instanceof Error ? err.message : "Could not send password reset email.");
+      } finally {
+        setBuyerAuthLoading(false);
+      }
+      return;
+    }
+
+    if (buyerAuthMode === "signin") {
+      if (buyerPassword.length < 6) {
+        setBuyerAuthError("Please enter your password.");
+        return;
+      }
+      setBuyerAuthLoading(true);
+      try {
         const user = await signInWithEmailPassword(email, buyerPassword);
+        const role = resolveUserRole(user);
+        if (role === "farmer") {
+          setBuyerAuthNotice("Note: This account is registered as a Farmer. You can also manage your farm in the Farmer Portal.");
+        }
         await onRegisterBuyer(buildBuyerProfileFromUser(user));
         setRegOpen(false);
         setBuyerPassword("");
-        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Authentication failed.";
+        setBuyerAuthError(msg);
+        if (/not confirmed/i.test(msg)) {
+          setPendingBuyerEmail(email);
+        }
+      } finally {
+        setBuyerAuthLoading(false);
       }
+      return;
+    }
 
-      const name = buyerName.trim();
-      if (name.length < 2) {
-        setBuyerAuthError("Please enter your full name.");
-        return;
-      }
+    const name = buyerName.trim();
+    const phone = normalizeDigits(buyerPhone);
+    if (name.length < 2) {
+      setBuyerAuthError("Please enter your full name.");
+      return;
+    }
+    if (!isValidIndianPhone(phone)) {
+      setBuyerAuthError("Please enter a valid 10-digit Indian mobile number.");
+      return;
+    }
+    const strength = validatePasswordStrength(buyerPassword);
+    if (!strength.valid) {
+      setBuyerAuthError(strength.message || "Please choose a stronger password.");
+      return;
+    }
+    if (buyerPassword !== buyerConfirmPassword) {
+      setBuyerAuthError("Password and confirm password do not match.");
+      return;
+    }
 
+    setBuyerAuthLoading(true);
+    try {
       const result = await signUpWithEmailPassword(email, buyerPassword, {
         full_name: name,
         role: "buyer",
+        phone_number: phone,
       });
       setBuyerPassword("");
+      setBuyerConfirmPassword("");
 
       if (result.needsEmailConfirmation || !result.user || !result.session) {
         setPendingBuyerEmail(email);
@@ -216,11 +273,12 @@ export function CustomerMode({
       await onRegisterBuyer(buildBuyerProfileFromUser(result.user));
       setRegOpen(false);
       setBuyerName("");
+      setBuyerPhone("");
       setBuyerEmail("");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Authentication failed.";
       setBuyerAuthError(msg);
-      if (/not confirmed/i.test(msg)) {
+      if (/not confirmed|already exists|verify/i.test(msg)) {
         setPendingBuyerEmail(email);
       }
     } finally {
@@ -370,7 +428,7 @@ export function CustomerMode({
 
           {!currentBuyer && regOpen && !showBuyerOtp && (
             <div className="bg-white border border-[#0284C7]/30 rounded-2xl p-4 sm:p-5 space-y-4 shadow-xs">
-              <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] max-w-xs">
+              <div className="grid grid-cols-3 p-1 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] max-w-sm">
                 <button
                   type="button"
                   onClick={() => { setBuyerAuthMode("signup"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
@@ -380,7 +438,7 @@ export function CustomerMode({
                       : "text-[#335C7A] hover:text-[#0F4C81]"
                   }`}
                 >
-                  New Buyer Sign Up
+                  Sign Up
                 </button>
                 <button
                   type="button"
@@ -393,27 +451,56 @@ export function CustomerMode({
                 >
                   Sign In
                 </button>
+                <button
+                  type="button"
+                  onClick={() => { setBuyerAuthMode("forgot"); setBuyerAuthError(null); setBuyerAuthNotice(null); }}
+                  className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
+                    buyerAuthMode === "forgot"
+                      ? "bg-[#0F4C81] text-white"
+                      : "text-[#335C7A] hover:text-[#0F4C81]"
+                  }`}
+                >
+                  Reset Password
+                </button>
               </div>
 
               <form
                 onSubmit={handleBuyerSubmit}
-                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end"
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-end"
               >
                 {buyerAuthMode === "signup" && (
-                  <div>
-                    <label htmlFor="b-name" className="block text-xs font-medium text-[#335C7A] mb-1">
-                      Full Name
-                    </label>
-                    <input
-                      id="b-name"
-                      type="text"
-                      required
-                      value={buyerName}
-                      onChange={(e) => setBuyerName(e.target.value)}
-                      placeholder="Your full name"
-                      className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
-                    />
-                  </div>
+                  <>
+                    <div>
+                      <label htmlFor="b-name" className="block text-xs font-medium text-[#335C7A] mb-1">
+                        Full Name
+                      </label>
+                      <input
+                        id="b-name"
+                        type="text"
+                        required
+                        value={buyerName}
+                        onChange={(e) => setBuyerName(e.target.value)}
+                        placeholder="Your full name"
+                        className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="b-phone" className="block text-xs font-medium text-[#335C7A] mb-1">
+                        10-Digit Mobile
+                      </label>
+                      <input
+                        id="b-phone"
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={10}
+                        required
+                        value={buyerPhone}
+                        onChange={(e) => setBuyerPhone(normalizeDigits(e.target.value).slice(0, 10))}
+                        placeholder="9876543210"
+                        className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm tabular-nums focus:outline-none focus:border-[#0284C7]"
+                      />
+                    </div>
+                  </>
                 )}
                 <div>
                   <label htmlFor="b-email" className="block text-xs font-medium text-[#335C7A] mb-1">
@@ -429,28 +516,51 @@ export function CustomerMode({
                     className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
                   />
                 </div>
-                <div>
-                  <label htmlFor="b-pass" className="block text-xs font-medium text-[#335C7A] mb-1">
-                    Password (min 6 chars)
-                  </label>
-                  <input
-                    id="b-pass"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={buyerPassword}
-                    onChange={(e) => setBuyerPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
-                  />
-                </div>
+                {buyerAuthMode !== "forgot" && (
+                  <div>
+                    <label htmlFor="b-pass" className="block text-xs font-medium text-[#335C7A] mb-1">
+                      {buyerAuthMode === "signup" ? "Password (8+ chars, A-Z, a-z, 0-9)" : "Password"}
+                    </label>
+                    <input
+                      id="b-pass"
+                      type="password"
+                      required
+                      minLength={buyerAuthMode === "signup" ? 8 : 6}
+                      value={buyerPassword}
+                      onChange={(e) => setBuyerPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                    />
+                  </div>
+                )}
+                {buyerAuthMode === "signup" && (
+                  <div>
+                    <label htmlFor="b-pass-confirm" className="block text-xs font-medium text-[#335C7A] mb-1">
+                      Confirm Password
+                    </label>
+                    <input
+                      id="b-pass-confirm"
+                      type="password"
+                      required
+                      minLength={8}
+                      value={buyerConfirmPassword}
+                      onChange={(e) => setBuyerConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="w-full min-h-[42px] px-3 rounded-lg border border-[#BAE6FD] text-sm focus:outline-none focus:border-[#0284C7]"
+                    />
+                  </div>
+                )}
                 <button
                   type="submit"
                   disabled={buyerAuthLoading}
                   className="min-h-[42px] px-4 rounded-lg bg-[#0F4C81] hover:bg-[#0A3A63] disabled:bg-slate-300 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {buyerAuthLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {buyerAuthMode === "signup" ? "Send Email OTP" : "Sign In"}
+                  {buyerAuthMode === "signup"
+                    ? "Send Email OTP"
+                    : buyerAuthMode === "forgot"
+                      ? "Send Reset Link"
+                      : "Sign In"}
                 </button>
               </form>
 
@@ -701,6 +811,15 @@ export function CustomerMode({
                               <Star className="w-3.5 h-3.5 text-[#F59E0B]" />
                               Quick Rating
                             </button>
+                            {(order.status === "reserved" || order.status === "confirmed") && (
+                              <button
+                                type="button"
+                                onClick={() => onCancelOrder(order, "Cancelled by buyer")}
+                                className="px-2.5 min-h-[34px] rounded-lg border border-[#B91C1C]/30 bg-white text-xs font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer"
+                              >
+                                Cancel Order
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>

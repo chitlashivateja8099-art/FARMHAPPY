@@ -35,12 +35,15 @@ import { DEMO_FARMER_SEED } from "../data/initialListings";
 import {
   buildFarmerProfileFromUser,
   isSupabaseConfigured,
+  requestPasswordReset,
   resendSignupEmailOtp,
+  resolveUserRole,
   signInWithEmailPassword,
   signInWithGoogleOAuth,
   signUpWithEmailPassword,
   uploadImageToSupabaseStorage,
 } from "../services/supabaseClient";
+import { createCaptureSessionApi } from "../services/apiService";
 import { EmailOtpVerification } from "./EmailOtpVerification";
 import { evaluateProduceWithAI } from "../services/geminiService";
 import type {
@@ -60,13 +63,14 @@ import {
   isValidAadhaar,
   isValidEmail,
   isValidIndianPhone,
-  makeSafeId,
   maskAadhaar,
   normalizeDigits,
   prepareCleanImageForAI,
   safeParseJsonResponse,
   sha256Hex,
   stampPhotoWithWatermark,
+  validateImageFile,
+  validatePasswordStrength,
 } from "../utils/security";
 import { AgroTwinPanel } from "./AgroTwinPanel";
 import { ProduceImage } from "./ProduceImage";
@@ -84,12 +88,28 @@ interface FarmerModeProps {
   farmVisits: FarmVisitRequest[];
   feedbackResponses: FeedbackResponseRecord[];
   onRegisterFarmer: (farmer: FarmerProfile, isDemoLogin?: boolean) => Promise<void>;
+  onUpdateFarmerProfile: (updates: {
+    fullName: string;
+    phoneNumber: string;
+    location: string;
+    farmBio?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onUpdateFarmerStatus: (farmerId: string, liveStatus: FarmerLiveStatus) => void;
   onLogoutFarmer: () => void | Promise<void>;
   onPhoneLinkRequested: (farmer: FarmerProfile, captureUrl: string) => Promise<void>;
   onPublishListing: (
     listing: ProduceListing
   ) => Promise<{ ok: boolean; error?: string; listing?: ProduceListing }>;
+  onUpdateListing: (
+    listingId: string,
+    updates: {
+      cropName: string;
+      pricePerKg: number;
+      quantityKg: number;
+      location: string;
+      status: "active" | "sold_out";
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
   onDeleteListing: (listingId: string) => Promise<{ ok: boolean; error?: string }>;
   onPhotoRejected: (farmer: FarmerProfile, reason: string) => Promise<void>;
   onSaveAgroTwin: (report: AgroTwinReport) => Promise<void>;
@@ -100,6 +120,7 @@ interface FarmerModeProps {
     rescheduleNote?: string
   ) => Promise<void>;
   onMarkOrderDelivered: (order: OrderRecord) => Promise<void>;
+  onCancelOrder: (order: OrderRecord, reason?: string) => Promise<void>;
   onOpenChat: (listing: ProduceListing) => void;
   onSwitchToBuyer: () => void;
 }
@@ -121,15 +142,18 @@ export function FarmerMode({
   farmVisits,
   feedbackResponses,
   onRegisterFarmer,
+  onUpdateFarmerProfile,
   onUpdateFarmerStatus,
   onLogoutFarmer,
   onPhoneLinkRequested,
   onPublishListing,
+  onUpdateListing,
   onDeleteListing,
   onPhotoRejected,
   onSaveAgroTwin,
   onUpdateFarmVisit,
   onMarkOrderDelivered,
+  onCancelOrder,
   onOpenChat,
   onSwitchToBuyer,
 }: FarmerModeProps) {
@@ -139,10 +163,11 @@ export function FarmerMode({
   const [rescheduleNote, setRescheduleNote] = useState("");
 
   // Real Supabase Authentication & Registration state (Email OTP)
-  const [authMode, setAuthMode] = useState<"signin" | "signup">("signup");
+  const [authMode, setAuthMode] = useState<"signin" | "signup" | "forgot">("signup");
   const [regName, setRegName] = useState("");
   const [regEmail, setRegEmail] = useState("");
   const [regPassword, setRegPassword] = useState("");
+  const [regConfirmPassword, setRegConfirmPassword] = useState("");
   const [regPhone, setRegPhone] = useState("");
   const [regAadhaar, setRegAadhaar] = useState("");
   const [regLocation, setRegLocation] = useState("");
@@ -152,6 +177,25 @@ export function FarmerMode({
   const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(null);
   const [showOtpScreen, setShowOtpScreen] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
+
+  // Edit Profile Modal State
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [epName, setEpName] = useState("");
+  const [epPhone, setEpPhone] = useState("");
+  const [epLocation, setEpLocation] = useState("");
+  const [epBio, setEpBio] = useState("");
+  const [epError, setEpError] = useState<string | null>(null);
+  const [epSaving, setEpSaving] = useState(false);
+
+  // Edit Listing Modal State
+  const [editingListing, setEditingListing] = useState<ProduceListing | null>(null);
+  const [elCropName, setElCropName] = useState("");
+  const [elPrice, setElPrice] = useState("");
+  const [elQty, setElQty] = useState("");
+  const [elLocation, setElLocation] = useState("");
+  const [elStatus, setElStatus] = useState<"active" | "sold_out">("active");
+  const [elError, setElError] = useState<string | null>(null);
+  const [elSaving, setElSaving] = useState(false);
 
   // Camera & upload state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -168,6 +212,7 @@ export function FarmerMode({
   // Phone capture link modal state
   const [phoneModalOpen, setPhoneModalOpen] = useState(false);
   const [phoneSessionId, setPhoneSessionId] = useState<string | null>(null);
+  const [phoneSessionToken, setPhoneSessionToken] = useState<string>("");
   const [phoneCaptureUrl, setPhoneCaptureUrl] = useState<string>("");
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [phoneSyncStatus, setPhoneSyncStatus] = useState<"idle" | "waiting" | "synced">("idle");
@@ -192,13 +237,22 @@ export function FarmerMode({
     }
   }, [currentFarmer?.location, farmLocation]);
 
-  // Poll phone capture session while waiting
+  // Poll signed phone capture session while waiting
   useEffect(() => {
-    if (!phoneSessionId || phoneSyncStatus !== "waiting") return;
+    if (!phoneSessionId || !phoneSessionToken || phoneSyncStatus !== "waiting") return;
     const timer = window.setInterval(async () => {
       try {
-        const resp = await fetch(`/api/capture-sessions/${encodeURIComponent(phoneSessionId)}`);
+        const resp = await fetch(
+          `/api/capture-sessions/${encodeURIComponent(phoneSessionId)}?token=${encodeURIComponent(phoneSessionToken)}`
+        );
         const parsed = await safeParseJsonResponse<{ status?: string; imageDataUrl?: string }>(resp);
+        if (resp.status === 410 || resp.status === 403 || resp.status === 404) {
+          setPhoneSyncStatus("idle");
+          setPhoneModalOpen(false);
+          setCameraError(parsed.error || "QR capture session expired. Generate a new QR code.");
+          window.clearInterval(timer);
+          return;
+        }
         if (!parsed.ok || !parsed.data) return;
         const data = parsed.data;
         if (data?.status === "captured" && data?.imageDataUrl) {
@@ -216,7 +270,7 @@ export function FarmerMode({
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [phoneSessionId, phoneSyncStatus]);
+  }, [phoneSessionId, phoneSessionToken, phoneSyncStatus]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -269,24 +323,26 @@ export function FarmerMode({
 
   const handleOpenPhoneCapture = async () => {
     if (!currentFarmer) return;
+    setCameraError(null);
+    if (!authUser) {
+      setCameraError(
+        "Please sign in with a verified Supabase farmer account to generate a secure phone-camera QR code."
+      );
+      return;
+    }
     stopCamera();
     onUpdateFarmerStatus(currentFarmer.farmerId, "Capturing Photo");
-    const sessionId = makeSafeId("cap");
-    const captureUrl = `${window.location.origin}/?mode=mobile-capture&sessionId=${encodeURIComponent(sessionId)}`;
 
-    try {
-      await fetch("/api/capture-sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId,
-          farmerName: currentFarmer.fullName,
-          farmerEmail: currentFarmer.email,
-        }),
-      });
-    } catch {
-      // Continue generating QR code
+    const created = await createCaptureSessionApi(currentFarmer.fullName);
+    if (!created.ok || !created.sessionId || !created.token) {
+      setCameraError(created.error || "Could not create a secure QR capture session. Please try again.");
+      return;
     }
+
+    // Never include email, phone, or Aadhaar PII inside the QR code payload.
+    const captureUrl = `${window.location.origin}/?mode=mobile-capture&sessionId=${encodeURIComponent(
+      created.sessionId
+    )}&token=${encodeURIComponent(created.token)}`;
 
     try {
       const qr = await QRCode.toDataURL(captureUrl, {
@@ -299,7 +355,8 @@ export function FarmerMode({
       setQrDataUrl("");
     }
 
-    setPhoneSessionId(sessionId);
+    setPhoneSessionId(created.sessionId);
+    setPhoneSessionToken(created.token);
     setPhoneCaptureUrl(captureUrl);
     setPhoneSyncStatus("waiting");
     setPhoneModalOpen(true);
@@ -313,6 +370,20 @@ export function FarmerMode({
 
     const email = regEmail.trim().toLowerCase();
     if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
+
+    if (authMode === "forgot") {
+      setRegLoading(true);
+      try {
+        await requestPasswordReset(email);
+        setRegNotice(`Password reset email sent to ${email}. Check your inbox and Spam folder.`);
+      } catch (err: any) {
+        setRegError(err?.message || "Could not send password reset email.");
+      } finally {
+        setRegLoading(false);
+      }
+      return;
+    }
+
     if (regPassword.length < 6) {
       return setRegError("Please enter your password (min 6 characters).");
     }
@@ -320,6 +391,13 @@ export function FarmerMode({
     setRegLoading(true);
     try {
       const user = await signInWithEmailPassword(email, regPassword);
+      const role = resolveUserRole(user);
+      if (role === "buyer") {
+        setRegError(
+          "This email is registered as a Buyer account, not a Farmer account. Please switch to the Buyer Portal to sign in."
+        );
+        return;
+      }
       const farmer = buildFarmerProfileFromUser(user);
       setRegPassword("");
       await onRegisterFarmer(farmer, true);
@@ -371,7 +449,9 @@ export function FarmerMode({
 
     if (name.length < 2) return setRegError("Please enter your full name.");
     if (!isValidEmail(email)) return setRegError("Please enter a valid email address.");
-    if (regPassword.length < 6) return setRegError("Please choose a password with at least 6 characters.");
+    const strength = validatePasswordStrength(regPassword);
+    if (!strength.valid) return setRegError(strength.message || "Please choose a stronger password.");
+    if (regPassword !== regConfirmPassword) return setRegError("Password and confirm password do not match.");
     if (!isValidIndianPhone(phone)) return setRegError("Please enter a valid 10-digit Indian mobile number.");
     if (!isValidAadhaar(aadhaar)) return setRegError("Please enter a valid 12-digit Aadhaar number.");
 
@@ -390,6 +470,7 @@ export function FarmerMode({
 
       setRegAadhaar("");
       setRegPassword("");
+      setRegConfirmPassword("");
 
       // Email OTP confirmation required: Supabase returns { user, session: null }
       if (result.needsEmailConfirmation || !result.user || !result.session) {
@@ -405,7 +486,11 @@ export function FarmerMode({
       await onRegisterFarmer(farmer, false);
       setFarmLocation(farmer.location);
     } catch (err: any) {
-      setRegError(err?.message || "Could not create farmer account.");
+      const msg = err?.message || "Could not create farmer account.";
+      setRegError(msg);
+      if (/not confirmed|already exists|verify/i.test(msg)) {
+        setPendingConfirmEmail(email);
+      }
     } finally {
       setRegLoading(false);
     }
@@ -467,6 +552,12 @@ export function FarmerMode({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const check = validateImageFile(file);
+    if (!check.valid) {
+      setEvalError(check.error || "Invalid image file.");
+      e.target.value = "";
+      return;
+    }
     stopCamera();
     setPublishedBanner(null);
     setEvalError(null);
@@ -708,7 +799,7 @@ export function FarmerMode({
             )}
 
             {/* Auth Mode Switcher */}
-            <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F2EFE6] border border-[#E5E0D5]">
+            <div className="grid grid-cols-3 p-1 rounded-xl bg-[#F2EFE6] border border-[#E5E0D5]">
               <button
                 type="button"
                 onClick={() => { setAuthMode("signup"); setRegError(null); setRegNotice(null); }}
@@ -718,7 +809,7 @@ export function FarmerMode({
                     : "text-[#506154] hover:text-[#17261A]"
                 }`}
               >
-                New Farmer Sign Up
+                Sign Up
               </button>
               <button
                 type="button"
@@ -729,11 +820,22 @@ export function FarmerMode({
                     : "text-[#506154] hover:text-[#17261A]"
                 }`}
               >
-                Existing Farmer Sign In
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthMode("forgot"); setRegError(null); setRegNotice(null); }}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                  authMode === "forgot"
+                    ? "bg-[#1B5E20] text-white shadow-xs"
+                    : "text-[#506154] hover:text-[#17261A]"
+                }`}
+              >
+                Reset Password
               </button>
             </div>
 
-            {authMode === "signin" ? (
+            {authMode === "signin" || authMode === "forgot" ? (
               <form onSubmit={handleSignInSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-[#506154] mb-1">Email Address</label>
@@ -747,18 +849,20 @@ export function FarmerMode({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-[#506154] mb-1">Password</label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={regPassword}
-                    onChange={(e) => setRegPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
-                  />
-                </div>
+                {authMode === "signin" && (
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Password</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={regPassword}
+                      onChange={(e) => setRegPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                )}
 
                 {regError && (
                   <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium space-y-2">
@@ -799,7 +903,7 @@ export function FarmerMode({
                   className="w-full min-h-[48px] bg-[#1B5E20] hover:bg-[#144A18] disabled:bg-[#C6D1C8] text-white text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {regLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />}
-                  Sign In to Farmer Portal
+                  {authMode === "forgot" ? "Send Password Reset Link" : "Sign In to Farmer Portal"}
                 </button>
               </form>
             ) : (
@@ -828,14 +932,26 @@ export function FarmerMode({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#506154] mb-1">Password (min 6 chars)</label>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Password (8+ chars, A-Z, a-z, 0-9)</label>
                     <input
                       type="password"
                       required
-                      minLength={6}
+                      minLength={8}
                       value={regPassword}
                       onChange={(e) => setRegPassword(e.target.value)}
-                      placeholder="Create a password"
+                      placeholder="Create a strong password"
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#506154] mb-1">Confirm Password</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={regConfirmPassword}
+                      onChange={(e) => setRegConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
                       className="w-full min-h-[44px] px-3 rounded-xl border border-[#D8D3C6] text-sm focus:outline-none focus:border-[#1B5E20]"
                     />
                   </div>
@@ -984,9 +1100,11 @@ export function FarmerMode({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#FEF3C7]">
             <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />
-            <span>{currentFarmer.verified ? "Email Verified Farmer" : "Demo / Pending Farmer"}</span>
+            <span>{currentFarmer.verified ? "Email Verified" : "Demo / Pending"}</span>
             <span aria-hidden="true">·</span>
-            <span className="tabular-nums">Aadhaar {currentFarmer.aadhaarMasked}</span>
+            <span className="tabular-nums" title="Aadhaar format validated and masked locally (not UIDAI-authenticated)">
+              Aadhaar Masked {currentFarmer.aadhaarMasked}
+            </span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 text-emerald-100">
               <span className="w-2 h-2 rounded-full bg-[#4ADE80]" />
@@ -1000,14 +1118,32 @@ export function FarmerMode({
             <span className="inline-flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-[#FBBF24]" />{currentFarmer.location}</span>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onLogoutFarmer}
-          className="self-start sm:self-auto px-4 min-h-[40px] rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-semibold text-white inline-flex items-center gap-2 cursor-pointer"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          Switch Farmer
-        </button>
+        <div className="self-start sm:self-auto flex flex-wrap gap-2">
+          {authUser && (
+            <button
+              type="button"
+              onClick={() => {
+                setEpName(currentFarmer.fullName);
+                setEpPhone(currentFarmer.phoneNumber);
+                setEpLocation(currentFarmer.location);
+                setEpBio(currentFarmer.farmBio || "");
+                setEpError(null);
+                setEditProfileOpen(true);
+              }}
+              className="px-4 min-h-[40px] rounded-xl border border-[#FBBF24]/50 bg-[#F59E0B]/20 hover:bg-[#F59E0B]/30 text-xs font-semibold text-[#FEF3C7] cursor-pointer"
+            >
+              Edit Profile
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onLogoutFarmer}
+            className="px-4 min-h-[40px] rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-semibold text-white inline-flex items-center gap-2 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Switch Farmer
+          </button>
+        </div>
       </section>
 
       {!authUser && (
@@ -1332,14 +1468,23 @@ export function FarmerMode({
                         </div>
                       </div>
 
-                      {o.status !== "delivered" && o.status !== "completed" && (
-                        <button
-                          type="button"
-                          onClick={() => onMarkOrderDelivered(o)}
-                          className="w-full min-h-[38px] rounded-lg bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold cursor-pointer"
-                        >
-                          Mark Delivered (Enable In-App Feedback)
-                        </button>
+                      {o.status !== "delivered" && o.status !== "completed" && o.status !== "cancelled" && (
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onMarkOrderDelivered(o)}
+                            className="flex-1 min-h-[38px] rounded-lg bg-[#1B5E20] hover:bg-[#144A18] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Mark Delivered
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onCancelOrder(o, "Cancelled by farmer")}
+                            className="px-3 min-h-[38px] rounded-lg border border-[#B91C1C]/35 bg-white text-[#B91C1C] text-xs font-semibold hover:bg-[#FEF2F2] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       )}
 
                       {o.status === "delivered" && !orderFeedback && (
@@ -1751,11 +1896,34 @@ export function FarmerMode({
                   <p className="text-xs text-[#1B5E20] font-medium tabular-nums">{item.healthScore}% Fresh · {item.edibilityStatus}</p>
                   <h3 className="font-display text-lg font-semibold">{item.cropName}</h3>
                 </div>
-                <div className="flex justify-between items-center pt-2 border-t border-[#EFECE3]">
-                  <span className="font-semibold tabular-nums">₹{item.farmerPricePerKg}/kg</span>
-                  <button type="button" onClick={() => onDeleteListing(item.listingId)} className="text-xs text-[#B91C1C] inline-flex items-center gap-1 cursor-pointer">
-                    <Trash2 className="w-3.5 h-3.5" /> Remove
-                  </button>
+                <div className="flex justify-between items-center pt-2 border-t border-[#EFECE3] gap-2">
+                  <span className="font-semibold tabular-nums">
+                    ₹{item.farmerPricePerKg}/kg · {item.quantityKg} kg
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingListing(item);
+                        setElCropName(item.cropName);
+                        setElPrice(String(item.farmerPricePerKg));
+                        setElQty(String(item.quantityKg));
+                        setElLocation(item.location);
+                        setElStatus(item.status === "sold_out" ? "sold_out" : "active");
+                        setElError(null);
+                      }}
+                      className="text-xs text-[#1B5E20] font-semibold hover:underline cursor-pointer"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteListing(item.listingId)}
+                      className="text-xs text-[#B91C1C] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Remove
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1778,7 +1946,7 @@ export function FarmerMode({
             <div>
               <h3 className="font-display text-xl font-semibold text-[#17261A]">Capture via Phone</h3>
               <p className="text-xs text-[#506154] mt-1">
-                Scan this QR code or open the emailed link sent to <strong>{currentFarmer.email}</strong>.
+                Scan this signed, single-use QR code with your phone camera (expires in 15 minutes). No personal email or Aadhaar data is stored in the QR.
               </p>
             </div>
             {qrDataUrl && <img src={qrDataUrl} alt="Phone camera capture QR code" className="w-48 h-48 mx-auto rounded-xl border border-[#E5E0D5]" />}
@@ -1794,6 +1962,135 @@ export function FarmerMode({
             >
               Open Mobile Link in New Tab <ExternalLink className="w-3.5 h-3.5" />
             </a>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Farmer Profile Modal */}
+      {editProfileOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label="Edit Farmer Profile">
+          <div className="fixed inset-0" onClick={() => setEditProfileOpen(false)} />
+          <div className="relative w-full max-w-md bg-white border border-[#1B5E20]/25 rounded-2xl p-6 space-y-4 shadow-xl">
+            <h3 className="font-display text-xl font-semibold text-[#17261A]">Edit Farmer Profile</h3>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setEpError(null);
+                if (epName.trim().length < 2) return setEpError("Please enter your full name.");
+                if (!isValidIndianPhone(epPhone)) return setEpError("Enter a valid 10-digit Indian mobile number.");
+                setEpSaving(true);
+                try {
+                  const res = await onUpdateFarmerProfile({
+                    fullName: epName.trim(),
+                    phoneNumber: normalizeDigits(epPhone),
+                    location: epLocation.trim() || "India",
+                    farmBio: epBio.trim(),
+                  });
+                  if (!res.ok) setEpError(res.error || "Could not update profile.");
+                  else setEditProfileOpen(false);
+                } finally {
+                  setEpSaving(false);
+                }
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">Full Name</label>
+                <input type="text" required value={epName} onChange={(e) => setEpName(e.target.value)} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm" />
+              </div>
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">10-Digit Mobile</label>
+                <input type="tel" maxLength={10} required value={epPhone} onChange={(e) => setEpPhone(normalizeDigits(e.target.value).slice(0, 10))} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm tabular-nums" />
+              </div>
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">Farm Location</label>
+                <input type="text" required value={epLocation} onChange={(e) => setEpLocation(e.target.value)} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm" />
+              </div>
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">Farm Bio (optional)</label>
+                <textarea rows={2} value={epBio} onChange={(e) => setEpBio(e.target.value)} className="w-full p-2.5 rounded-lg border border-[#D8D3C6] text-sm" />
+              </div>
+              {epError && <p className="text-[#991B1B] bg-[#FEF2F2] border border-[#B91C1C]/25 rounded-lg p-2.5">{epError}</p>}
+              <div className="flex gap-2 pt-1">
+                <button type="submit" disabled={epSaving} className="flex-1 min-h-[42px] rounded-xl bg-[#1B5E20] text-white font-semibold cursor-pointer disabled:opacity-60">
+                  {epSaving ? "Saving…" : "Save Profile"}
+                </button>
+                <button type="button" onClick={() => setEditProfileOpen(false)} className="px-4 min-h-[42px] rounded-xl border border-[#D8D3C6] cursor-pointer">
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Product Listing Modal */}
+      {editingListing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-label="Edit Product Listing">
+          <div className="fixed inset-0" onClick={() => setEditingListing(null)} />
+          <div className="relative w-full max-w-md bg-white border border-[#1B5E20]/25 rounded-2xl p-6 space-y-4 shadow-xl">
+            <h3 className="font-display text-xl font-semibold text-[#17261A]">Edit Listing</h3>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setElError(null);
+                const priceNum = Number(elPrice);
+                const qtyNum = Number(elQty);
+                if (elCropName.trim().length < 2) return setElError("Crop name is required.");
+                if (!Number.isFinite(priceNum) || priceNum <= 0) return setElError("Price must be greater than ₹0.");
+                if (!Number.isFinite(qtyNum) || qtyNum < 0) return setElError("Quantity cannot be negative.");
+                setElSaving(true);
+                try {
+                  const res = await onUpdateListing(editingListing.listingId, {
+                    cropName: elCropName.trim(),
+                    pricePerKg: priceNum,
+                    quantityKg: qtyNum,
+                    location: elLocation.trim() || editingListing.location,
+                    status: elStatus,
+                  });
+                  if (!res.ok) setElError(res.error || "Could not update listing.");
+                  else setEditingListing(null);
+                } finally {
+                  setElSaving(false);
+                }
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">Crop Name</label>
+                <input type="text" required value={elCropName} onChange={(e) => setElCropName(e.target.value)} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm" />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-[#506154] mb-1">Price (₹/kg)</label>
+                  <input type="number" min={1} step="any" required value={elPrice} onChange={(e) => setElPrice(e.target.value)} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm tabular-nums" />
+                </div>
+                <div>
+                  <label className="block font-medium text-[#506154] mb-1">Quantity (kg)</label>
+                  <input type="number" min={0} step="any" required value={elQty} onChange={(e) => setElQty(e.target.value)} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm tabular-nums" />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">Location</label>
+                <input type="text" required value={elLocation} onChange={(e) => setElLocation(e.target.value)} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] text-sm" />
+              </div>
+              <div>
+                <label className="block font-medium text-[#506154] mb-1">Status</label>
+                <select value={elStatus} onChange={(e) => setElStatus(e.target.value === "sold_out" ? "sold_out" : "active")} className="w-full min-h-[40px] px-3 rounded-lg border border-[#D8D3C6] bg-white text-sm">
+                  <option value="active">Active</option>
+                  <option value="sold_out">Sold Out</option>
+                </select>
+              </div>
+              {elError && <p className="text-[#991B1B] bg-[#FEF2F2] border border-[#B91C1C]/25 rounded-lg p-2.5">{elError}</p>}
+              <div className="flex gap-2 pt-1">
+                <button type="submit" disabled={elSaving} className="flex-1 min-h-[42px] rounded-xl bg-[#1B5E20] text-white font-semibold cursor-pointer disabled:opacity-60">
+                  {elSaving ? "Saving…" : "Save Changes"}
+                </button>
+                <button type="button" onClick={() => setEditingListing(null)} className="px-4 min-h-[42px] rounded-xl border border-[#D8D3C6] cursor-pointer">
+                  Cancel
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

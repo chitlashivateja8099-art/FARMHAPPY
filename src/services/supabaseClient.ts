@@ -403,6 +403,51 @@ export async function signOutSupabase(): Promise<void> {
   await supabase.auth.signOut();
 }
 
+export async function getAccessToken(): Promise<string | null> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return null;
+  const { data } = await supabase.auth.getSession();
+  return data?.session?.access_token || null;
+}
+
+export async function requestPasswordReset(email: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || !normalized.includes("@")) {
+    throw new Error("Please enter a valid registered email address.");
+  }
+  const { error } = await supabase.auth.resetPasswordForEmail(normalized, {
+    redirectTo: getAuthCallbackUrl(),
+  });
+  if (error) {
+    if (/rate limit|security purposes|too many/i.test(error.message)) {
+      throw new Error("Please wait 60 seconds before requesting another password reset email.");
+    }
+    throw new Error(error.message || "Could not send password reset email.");
+  }
+}
+
+export async function updateUserPassword(newPassword: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) throw new Error(error.message || "Could not update password.");
+}
+
+export async function updateFarmerAuthMetadata(updates: {
+  full_name?: string;
+  phone_number?: string;
+  location?: string;
+  farm_bio?: string;
+}): Promise<User | null> {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { data, error } = await supabase.auth.updateUser({ data: updates });
+  if (error) throw new Error(error.message || "Could not update profile.");
+  return data?.user ?? null;
+}
+
 export async function getCurrentSupabaseUser(): Promise<User | null> {
   const supabase = getSupabaseClient();
   if (!supabase) return null;
@@ -420,7 +465,7 @@ export function buildFarmerProfileFromUser(user: User): FarmerProfile {
   const meta = (user.user_metadata || {}) as Record<string, unknown>;
   const contactEmail = String(user.email || meta.email || "");
   const phoneNumber = String(user.phone || meta.phone_number || "");
-  const isVerified = Boolean(user.email_confirmed_at);
+  const isEmailConfirmed = Boolean(user.email_confirmed_at);
   return {
     farmerId: user.id,
     ownerUid: user.id,
@@ -430,8 +475,9 @@ export function buildFarmerProfileFromUser(user: User): FarmerProfile {
     aadhaarMasked: String(meta.aadhaar_masked || "XXXX-XXXX-0000"),
     aadhaarHash: String(meta.aadhaar_hash || ""),
     location: String(meta.location || "India"),
-    verified: isVerified,
-    accountStatus: isVerified ? "verified" : "pending",
+    farmBio: meta.farm_bio ? String(meta.farm_bio) : undefined,
+    verified: isEmailConfirmed,
+    accountStatus: isEmailConfirmed ? "verified" : "pending",
     liveStatus: "Online Now",
     blurryRejections: 0,
     lastSeen: new Date().toISOString(),
@@ -746,7 +792,7 @@ function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string; mime: string
 async function hashBytesPrefix(bytes: Uint8Array): Promise<string> {
   try {
     if (typeof crypto !== "undefined" && crypto.subtle) {
-      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const digest = await crypto.subtle.digest("SHA-256", bytes.slice());
       return Array.from(new Uint8Array(digest))
         .slice(0, 8)
         .map((b) => b.toString(16).padStart(2, "0"))

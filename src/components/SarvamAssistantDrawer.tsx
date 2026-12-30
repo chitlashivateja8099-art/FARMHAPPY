@@ -98,6 +98,32 @@ export function SarvamAssistantDrawer({ portal, contextSummary }: SarvamAssistan
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, busy]);
 
+  // Stop active microphone stream & audio playback when drawer closes or unmounts
+  useEffect(() => {
+    if (open) return;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    mediaRecorderRef.current = null;
+    setRecording(false);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    setSpeakingIdx(null);
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+    };
+  }, []);
+
   const sendText = async (textInput: string) => {
     const text = textInput.trim();
     if (!text || busy) return;

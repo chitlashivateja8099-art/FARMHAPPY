@@ -73,14 +73,37 @@ export function VoiceFeedbackModal({
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    if (!order) return;
+    if (!order) {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      if (audioRef.current) audioRef.current.pause();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      setRecording(false);
+      setSpeaking(false);
+      return;
+    }
     setLang(order.preferredLanguage || "en-IN");
     setQIdx(0);
     setTranscript([]);
     setDraft("");
     setDoneSummary(null);
     setErrorMsg(null);
-  }, [order?.orderId]);
+  }, [order?.orderId, Boolean(order)]);
+
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      if (audioRef.current) audioRef.current.pause();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   if (!order) return null;
 
@@ -262,7 +285,13 @@ export function VoiceFeedbackModal({
                 <button
                   key={code}
                   type="button"
-                  onClick={() => setLang(code)}
+                  onClick={() => {
+                    if (code === lang) return;
+                    setLang(code);
+                    if (transcript.length > 0 && qIdx < qs.length) {
+                      setErrorMsg("Language switched for remaining questions.");
+                    }
+                  }}
                   className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
                     lang === code ? "bg-[#0F4C81] text-white" : "bg-white border border-[#BAE6FD] text-[#0F4C81]"
                   }`}

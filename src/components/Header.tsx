@@ -102,10 +102,11 @@ export function Header({
         {/* Genuine Live Database Connection Indicator */}
         <div
           title={supabaseStatusMessage || statusLabel}
-          className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-medium text-white/90 shrink-0"
+          className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-medium text-white/90 shrink-0"
+          aria-label={statusLabel}
         >
           <span className={`w-2 h-2 rounded-full ${statusDot}`} />
-          <span>{statusLabel}</span>
+          <span className="hidden sm:inline">{statusLabel}</span>
         </div>
       </div>
     </header>

@@ -318,9 +318,11 @@ export function ProductDetailsModal({
                 <span className="inline-flex items-center gap-1">
                   <MapPin className="w-3.5 h-3.5 text-[#0284C7]" /> {listing.location}
                 </span>
-                <span className="inline-flex items-center gap-1 tabular-nums">
-                  <Phone className="w-3.5 h-3.5 text-[#0284C7]" /> {listing.farmerPhone}
-                </span>
+                {listing.farmerPhone && (
+                  <span className="inline-flex items-center gap-1 tabular-nums">
+                    <Phone className="w-3.5 h-3.5 text-[#0284C7]" /> {listing.farmerPhone}
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-1">
                   <Leaf className="w-3.5 h-3.5 text-[#1B5E20]" /> Season: {intel?.growingSeason || listing.growingSeason || "Seasonal"}
                 </span>

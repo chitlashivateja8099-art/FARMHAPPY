@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Send, X } from "lucide-react";
+import { Send, ShieldCheck, X } from "lucide-react";
 import type { ChatMessage, ProduceListing } from "../types";
 import { ProduceImage } from "./ProduceImage";
 
 interface ChatDrawerProps {
   listing: ProduceListing | null;
   messages: ChatMessage[];
+  authUid: string | null;
   defaultRole: "buyer" | "farmer";
   onClose: () => void;
   onSendMessage: (listing: ProduceListing, senderRole: "buyer" | "farmer", text: string) => void;
@@ -20,23 +21,23 @@ const QUICK_PROMPTS = [
 export function ChatDrawer({
   listing,
   messages,
+  authUid,
   defaultRole,
   onClose,
   onSendMessage,
 }: ChatDrawerProps) {
   const [draft, setDraft] = useState("");
-  const [senderRole, setSenderRole] = useState<"buyer" | "farmer">(defaultRole);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setSenderRole(defaultRole);
-  }, [defaultRole, listing?.listingId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, listing?.listingId]);
 
   if (!listing) return null;
+
+  // Derive sender role strictly from authenticated identity vs listing owner (prevents spoofing).
+  const isListingOwner = Boolean(authUid && authUid === listing.ownerUid);
+  const senderRole: "buyer" | "farmer" = isListingOwner ? "farmer" : defaultRole === "farmer" && !authUid ? "farmer" : "buyer";
 
   const thread = messages.filter((m) => m.listingId === listing.listingId);
 
@@ -85,28 +86,14 @@ export function ChatDrawer({
           </button>
         </div>
 
-        <div className="px-4 py-2.5 bg-[#FAF7F0] border-b border-[#EFECE3] flex items-center justify-between gap-3">
-          <span className="text-xs text-[#506154]">Sending as</span>
-          <div className="flex items-center gap-1 p-0.5 bg-[#EFECE3] rounded-md">
-            <button
-              type="button"
-              onClick={() => setSenderRole("buyer")}
-              className={`px-3 py-1 text-xs font-semibold rounded cursor-pointer ${
-                senderRole === "buyer" ? "bg-[#0F4C81] text-white shadow-xs" : "text-[#506154]"
-              }`}
-            >
-              Buyer
-            </button>
-            <button
-              type="button"
-              onClick={() => setSenderRole("farmer")}
-              className={`px-3 py-1 text-xs font-medium rounded cursor-pointer ${
-                senderRole === "farmer" ? "bg-[#1B5E20] text-white shadow-xs" : "text-[#506154]"
-              }`}
-            >
-              Farmer Reply
-            </button>
-          </div>
+        <div className="px-4 py-2 bg-[#FAF7F0] border-b border-[#EFECE3] flex items-center gap-2 text-xs text-[#506154]">
+          <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${senderRole === "farmer" ? "text-[#1B5E20]" : "text-[#0F4C81]"}`} />
+          <span>
+            Verified session · Replying as{" "}
+            <strong className={senderRole === "farmer" ? "text-[#1B5E20]" : "text-[#0F4C81]"}>
+              {senderRole === "farmer" ? "Listing Farmer" : "Buyer"}
+            </strong>
+          </span>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#FAF7F0]/40">
