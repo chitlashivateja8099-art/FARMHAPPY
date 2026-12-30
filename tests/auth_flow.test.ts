@@ -114,4 +114,15 @@ describe("Supabase Auth Redirect, Roles & Error Handling", () => {
       "Template body must NOT include {{ .ConfirmationURL }}"
     );
   });
+
+  it("uses exact canonical callback URL in resetPasswordForEmail without extra query params", () => {
+    const src = fs.readFileSync(
+      path.resolve(process.cwd(), "src/services/supabaseClient.ts"),
+      "utf8"
+    );
+    assert.match(
+      src,
+      /resetPasswordForEmail\(normalized,\s*\{\s*redirectTo:\s*getAuthCallbackUrl\(\),?\s*\}\)/
+    );
+  });
 });

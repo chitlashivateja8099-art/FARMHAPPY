@@ -20,6 +20,32 @@ const SUPABASE_ANON_KEY = (
 export const PRODUCTION_SITE_URL = "https://farmhappy.vercel.app";
 export const AUTH_CALLBACK_PATH = "/auth/callback";
 export const PENDING_ROLE_KEY = "happyfarm_pending_auth_role";
+export const PENDING_AUTH_FLOW_KEY = "happyfarm_pending_auth_flow";
+
+function setPendingAuthFlow(flow: "recovery" | "signup"): void {
+  try {
+    window.localStorage.setItem(
+      PENDING_AUTH_FLOW_KEY,
+      JSON.stringify({ flow, ts: Date.now() })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function consumePendingAuthFlow(): "recovery" | "signup" | null {
+  try {
+    const raw = window.localStorage.getItem(PENDING_AUTH_FLOW_KEY);
+    window.localStorage.removeItem(PENDING_AUTH_FLOW_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { flow?: string; ts?: number };
+    // Ignore stale flags older than 2 hours
+    if (!parsed?.ts || Date.now() - parsed.ts > 2 * 60 * 60 * 1000) return null;
+    return parsed.flow === "recovery" || parsed.flow === "signup" ? parsed.flow : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Returns the canonical Supabase auth callback redirect URL.
@@ -269,6 +295,7 @@ export async function signUpWithEmailPassword(
   const supabase = getSupabaseClient();
   if (!supabase) throw new Error("Supabase is not configured.");
   setPendingAuthRole(metadata.role);
+  setPendingAuthFlow("signup");
 
   // Set emailRedirectTo to the canonical callback route:
   // - Ignored when Supabase's "Confirm signup" template sends OTP-only ({{ .Token }}).
@@ -369,7 +396,9 @@ export async function verifySignupEmailOtp(
 }
 
 /**
- * Requests a fresh email OTP code for a pending signup without sending a redirect URL.
+ * Requests a fresh email OTP code for a pending signup.
+ * Passes the canonical callback URL as a safe fallback only if the Supabase
+ * email template still contains `{{ .ConfirmationURL }}`.
  */
 export async function resendSignupEmailOtp(email: string): Promise<void> {
   const supabase = getSupabaseClient();
@@ -433,12 +462,14 @@ export async function requestPasswordReset(email: string): Promise<void> {
   if (!normalized || !normalized.includes("@")) {
     throw new Error("Please enter a valid registered email address.");
   }
-  const baseCallback = getAuthCallbackUrl();
-  const separator = baseCallback.includes("?") ? "&" : "?";
+  setPendingAuthFlow("recovery");
+  // Use the EXACT canonical callback URL (no extra query params) so strict
+  // Supabase Redirect URL allowlists never reject or fall back to Site URL.
   const { error } = await supabase.auth.resetPasswordForEmail(normalized, {
-    redirectTo: `${baseCallback}${separator}type=recovery`,
+    redirectTo: getAuthCallbackUrl(),
   });
   if (error) {
+    consumePendingAuthFlow();
     if (/rate limit|security purposes|too many/i.test(error.message)) {
       throw new Error("Please wait 60 seconds before requesting another password reset email.");
     }
@@ -657,7 +688,12 @@ export function completeAuthCallbackFromUrl(): Promise<AuthCallbackOutcome> {
 
       // Case 2: PKCE Authorization Code (?code=...)
       if (code) {
+        let sawRecoveryEvent = false;
+        const { data: eventSub } = supabase.auth.onAuthStateChange((event) => {
+          if (event === "PASSWORD_RECOVERY") sawRecoveryEvent = true;
+        });
         const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+        eventSub.subscription.unsubscribe();
         cleanUrl();
         if (error) {
           // If the user is already authenticated (e.g., refreshed right after exchange), succeed gracefully
@@ -681,7 +717,11 @@ export function completeAuthCallbackFromUrl(): Promise<AuthCallbackOutcome> {
         if (data.session?.user) {
           const role = resolveUserRole(data.session.user);
           clearPendingAuthRole();
-          const detectedType = rawType || (searchParams.get("recovery") ? "recovery" : "signup");
+          const pendingFlow = consumePendingAuthFlow();
+          const detectedType =
+            sawRecoveryEvent || rawType === "recovery" || pendingFlow === "recovery"
+              ? "recovery"
+              : rawType || "signup";
           return {
             status: "success",
             user: data.session.user,
