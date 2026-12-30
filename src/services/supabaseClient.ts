@@ -270,13 +270,16 @@ export async function signUpWithEmailPassword(
   if (!supabase) throw new Error("Supabase is not configured.");
   setPendingAuthRole(metadata.role);
 
-  // NOTE: Intentionally omit `emailRedirectTo` because HappyFarm uses
-  // in-app Email OTP verification ({{ .Token }} in Supabase Confirm signup template).
+  // Set emailRedirectTo to the canonical callback route:
+  // - Ignored when Supabase's "Confirm signup" template sends OTP-only ({{ .Token }}).
+  // - Ensures fallback confirmation links redirect to https://farmhappy.vercel.app/auth/callback
+  //   (or localhost during dev) instead of a broken/unreachable default Site URL.
   const { data, error } = await supabase.auth.signUp({
     email: email.trim().toLowerCase(),
     password,
     options: {
       data: metadata,
+      emailRedirectTo: getAuthCallbackUrl(),
     },
   });
   if (error) {
@@ -332,9 +335,19 @@ export async function verifySignupEmailOtp(
   if (error) {
     const code = (error.code || "").toLowerCase();
     const msg = (error.message || "").toLowerCase();
-    if (code === "otp_expired" || msg.includes("expired") || msg.includes("invalid")) {
+    if (msg.includes("already confirmed") || msg.includes("already verified")) {
       throw new Error(
-        "Incorrect or expired verification code. Please check the digits in your latest email, or tap Resend OTP for a new code."
+        "This email is already verified. Please switch to Sign In and use your email and password."
+      );
+    }
+    if (code === "otp_expired" || msg.includes("expired")) {
+      throw new Error(
+        "This OTP code has expired or was already used. Tap Resend OTP to get a fresh 6-digit code."
+      );
+    }
+    if (msg.includes("invalid") || msg.includes("token")) {
+      throw new Error(
+        "Incorrect verification code. Please check the 6-digit code in your latest email, or tap Resend OTP."
       );
     }
     if (msg.includes("rate limit") || msg.includes("too many")) {
@@ -370,6 +383,9 @@ export async function resendSignupEmailOtp(email: string): Promise<void> {
   const { error } = await supabase.auth.resend({
     type: "signup",
     email: normalizedEmail,
+    options: {
+      emailRedirectTo: getAuthCallbackUrl(),
+    },
   });
 
   if (error) {
@@ -417,8 +433,10 @@ export async function requestPasswordReset(email: string): Promise<void> {
   if (!normalized || !normalized.includes("@")) {
     throw new Error("Please enter a valid registered email address.");
   }
+  const baseCallback = getAuthCallbackUrl();
+  const separator = baseCallback.includes("?") ? "&" : "?";
   const { error } = await supabase.auth.resetPasswordForEmail(normalized, {
-    redirectTo: getAuthCallbackUrl(),
+    redirectTo: `${baseCallback}${separator}type=recovery`,
   });
   if (error) {
     if (/rate limit|security purposes|too many/i.test(error.message)) {
@@ -533,21 +551,21 @@ const VALID_OTP_TYPES = new Set<EmailOtpType>([
   "email",
 ]);
 
-function formatFriendlyAuthError(rawMessage: string, rawCode?: string | null): string {
+export function formatFriendlyAuthError(rawMessage: string, rawCode?: string | null): string {
   const msg = (rawMessage || "").toLowerCase();
   const code = (rawCode || "").toLowerCase();
 
   if (code === "otp_expired" || msg.includes("expired")) {
-    return "This confirmation link has expired. Please request a new confirmation email below and click the latest link.";
+    return "This confirmation link has expired. Please request a new confirmation email below and use the latest code.";
   }
   if (msg.includes("code verifier") || msg.includes("both auth code and code verifier")) {
-    return "This confirmation link must be opened in the same browser where you registered, or the link has already been used. Try signing in with your email and password, or resend a new confirmation email.";
+    return "This confirmation link must be opened in the same browser where you registered, or the link has already been used. Try signing in with your email and password, or resend a new verification code.";
   }
   if (msg.includes("already") || msg.includes("consumed") || msg.includes("flow state")) {
     return "This confirmation link has already been used. You can sign in directly with your email and password.";
   }
   if (code === "access_denied" || msg.includes("invalid") || msg.includes("not valid")) {
-    return "This confirmation link is invalid or has already been replaced by a newer email. Please sign in or request a new confirmation link.";
+    return "This confirmation link is invalid or has already been replaced by a newer email. Please sign in or request a new verification code.";
   }
   return rawMessage || "We could not verify your email confirmation link. Please sign in or request a new confirmation email.";
 }
@@ -663,12 +681,16 @@ export function completeAuthCallbackFromUrl(): Promise<AuthCallbackOutcome> {
         if (data.session?.user) {
           const role = resolveUserRole(data.session.user);
           clearPendingAuthRole();
+          const detectedType = rawType || (searchParams.get("recovery") ? "recovery" : "signup");
           return {
             status: "success",
             user: data.session.user,
             role,
-            authType: rawType || "signup",
-            message: "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
+            authType: detectedType,
+            message:
+              detectedType === "recovery"
+                ? "Password reset verified! Redirecting you to choose a new password…"
+                : "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
           };
         }
       }
@@ -710,7 +732,10 @@ export function completeAuthCallbackFromUrl(): Promise<AuthCallbackOutcome> {
             user: verifiedUser,
             role,
             authType: otpType,
-            message: "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
+            message:
+              otpType === "recovery"
+                ? "Password reset verified! Redirecting you to choose a new password…"
+                : "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
           };
         }
       }
@@ -732,12 +757,16 @@ export function completeAuthCallbackFromUrl(): Promise<AuthCallbackOutcome> {
         if (data.session?.user) {
           const role = resolveUserRole(data.session.user);
           clearPendingAuthRole();
+          const detectedType = rawType || (searchParams.get("recovery") ? "recovery" : "signup");
           return {
             status: "success",
             user: data.session.user,
             role,
-            authType: rawType || "signup",
-            message: "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
+            authType: detectedType,
+            message:
+              detectedType === "recovery"
+                ? "Password reset verified! Redirecting you to choose a new password…"
+                : "Your email has been confirmed successfully! Redirecting you to HappyFarm…",
           };
         }
       }

@@ -832,11 +832,16 @@ function AppContent() {
   }, [authUser, mobileSessionId, inAuthCallback]);
 
   const handleAuthCallbackComplete = useCallback(
-    (user: User, role: "farmer" | "buyer", message: string) => {
+    (user: User, role: "farmer" | "buyer", message: string, authType?: string) => {
       setAuthUser(user);
       hydrateProfileFromAuthUser(user, role, true);
       window.history.replaceState({}, document.title, "/");
       setInAuthCallback(false);
+      if (authType === "recovery") {
+        setRecoveryModalOpen(true);
+        setStatusToast("Password reset verified. Please set your new password.");
+        return;
+      }
       setStatusToast(
         role === "farmer"
           ? `Email verified! Welcome to the Farmer Portal.`

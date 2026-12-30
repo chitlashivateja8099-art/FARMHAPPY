@@ -868,15 +868,27 @@ export function FarmerMode({
                   <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium space-y-2">
                     <p>{regError}</p>
                     {pendingConfirmEmail && (
-                      <button
-                        type="button"
-                        disabled={resendLoading}
-                        onClick={handleResendConfirmation}
-                        className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#1B5E20] cursor-pointer"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                        Verify Email with 6-digit OTP
-                      </button>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRegError(null);
+                            setShowOtpScreen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#1B5E20] cursor-pointer"
+                        >
+                          Enter 6-digit OTP
+                        </button>
+                        <button
+                          type="button"
+                          disabled={resendLoading}
+                          onClick={handleResendConfirmation}
+                          className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#1B5E20] cursor-pointer disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                          Resend 6-digit OTP
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1017,15 +1029,27 @@ export function FarmerMode({
                   </div>
                 )}
                 {!regNotice && pendingConfirmEmail && (
-                  <button
-                    type="button"
-                    disabled={resendLoading}
-                    onClick={handleResendConfirmation}
-                    className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
-                    Send 6-digit email OTP to verify
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRegError(null);
+                        setShowOtpScreen(true);
+                      }}
+                      className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      Enter 6-digit OTP
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resendLoading}
+                      onClick={handleResendConfirmation}
+                      className="text-xs font-semibold text-[#1B5E20] underline underline-offset-2 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? "animate-spin" : ""}`} />
+                      Resend 6-digit email OTP
+                    </button>
+                  </div>
                 )}
 
                 <button

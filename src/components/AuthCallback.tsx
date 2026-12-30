@@ -8,14 +8,26 @@ import {
 } from "../services/supabaseClient";
 
 interface AuthCallbackProps {
-  onAuthenticated: (user: User, role: "farmer" | "buyer", message: string) => void;
+  onAuthenticated: (
+    user: User,
+    role: "farmer" | "buyer",
+    message: string,
+    authType?: string
+  ) => void;
   onNavigatePortal: (role: "farmer" | "buyer") => void;
 }
 
 export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallbackProps) {
   const ranRef = useRef(false);
+  const navigatedRef = useRef(false);
   const [outcome, setOutcome] = useState<AuthCallbackOutcome | null>(null);
   const [countdown, setCountdown] = useState(3);
+
+  const finishAuth = (user: User, role: "farmer" | "buyer", message: string, authType?: string) => {
+    if (navigatedRef.current) return;
+    navigatedRef.current = true;
+    onAuthenticated(user, role, message, authType);
+  };
 
   // Resend confirmation email state (shown on error / expired link)
   const [resendEmail, setResendEmail] = useState("");
@@ -46,12 +58,12 @@ export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallback
     const role = outcome.role || "buyer";
 
     if (countdown <= 0) {
-      onAuthenticated(outcome.user, role, outcome.message);
+      finishAuth(outcome.user, role, outcome.message, outcome.authType);
       return;
     }
     const timer = window.setTimeout(() => setCountdown((c) => c - 1), 1000);
     return () => window.clearTimeout(timer);
-  }, [outcome, countdown, onAuthenticated]);
+  }, [outcome, countdown]);
 
   const handleResend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,9 +140,11 @@ export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallback
                 {isFarmer ? "Verified Farmer Account" : "Verified Buyer Account"}
               </span>
               <h1 className="font-display text-2xl font-semibold text-[#17261A]">
-                {outcome.status === "already_verified"
-                  ? "Already Verified & Signed In"
-                  : "Email Confirmed!"}
+                {outcome.authType === "recovery"
+                  ? "Password Reset Verified"
+                  : outcome.status === "already_verified"
+                    ? "Already Verified & Signed In"
+                    : "Email Confirmed!"}
               </h1>
               <p className="text-sm text-[#506154] leading-relaxed">{outcome.message}</p>
               {outcome.user?.email && (
@@ -140,14 +154,19 @@ export function AuthCallback({ onAuthenticated, onNavigatePortal }: AuthCallback
 
             <button
               type="button"
-              onClick={() => outcome.user && onAuthenticated(outcome.user, targetRole, outcome.message)}
+              onClick={() =>
+                outcome.user &&
+                finishAuth(outcome.user, targetRole, outcome.message, outcome.authType)
+              }
               className={`w-full min-h-[48px] rounded-xl text-sm font-semibold text-white inline-flex items-center justify-center gap-2 cursor-pointer transition-colors ${
                 isFarmer
                   ? "bg-[#1B5E20] hover:bg-[#144A18]"
                   : "bg-[#0F4C81] hover:bg-[#0A3A63]"
               }`}
             >
-              Continue to {isFarmer ? "Farmer Portal" : "Buyer Portal"}
+              {outcome.authType === "recovery"
+                ? "Set New Password"
+                : `Continue to ${isFarmer ? "Farmer Portal" : "Buyer Portal"}`}
               <ArrowRight className="w-4 h-4" />
             </button>
             <p className="text-xs text-[#506154] tabular-nums">

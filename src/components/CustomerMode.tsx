@@ -568,15 +568,27 @@ export function CustomerMode({
                 <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#B91C1C]/25 text-xs text-[#991B1B] font-medium space-y-2">
                   <p>{buyerAuthError}</p>
                   {pendingBuyerEmail && (
-                    <button
-                      type="button"
-                      disabled={buyerResendLoading}
-                      onClick={handleBuyerResend}
-                      className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#0F4C81] cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
-                      Verify email with 6-digit OTP
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBuyerAuthError(null);
+                          setShowBuyerOtp(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#0F4C81] cursor-pointer"
+                      >
+                        Enter 6-digit OTP
+                      </button>
+                      <button
+                        type="button"
+                        disabled={buyerResendLoading}
+                        onClick={handleBuyerResend}
+                        className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 text-[#0F4C81] cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${buyerResendLoading ? "animate-spin" : ""}`} />
+                        Resend 6-digit OTP
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
